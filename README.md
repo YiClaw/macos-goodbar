@@ -19,11 +19,11 @@
 
 GoodBar is an experimental macOS companion for Intel and Apple silicon Macs. Touch Bar availability depends on the Mac model, not on whether the processor is Intel or Apple silicon.
 
-> **Repository status:** the source lives in the public [`macos-goodbar`](https://github.com/yihuirui/macos-goodbar) repository, and prebuilt packages are attached to [GitHub Releases](https://github.com/yihuirui/macos-goodbar/releases). Packages are ad-hoc signed and not notarized.
+> **Repository status:** the source lives in the public [`macos-goodbar`](https://github.com/YiClaw/macos-goodbar) repository, and prebuilt packages are attached to [GitHub Releases](https://github.com/YiClaw/macos-goodbar/releases). Packages are ad-hoc signed and not notarized.
 
 ## Install
 
-1. Download `GoodBar-0.3.6-<arch>.zip` from the [latest release](https://github.com/yihuirui/macos-goodbar/releases/latest) — `arm64` for Apple silicon, `x86_64` for Intel.
+1. Download `GoodBar-0.3.6-<arch>.zip` from the [latest release](https://github.com/YiClaw/macos-goodbar/releases/latest) — `arm64` for Apple silicon, `x86_64` for Intel.
 2. Unzip and drag `GoodBar.app` into `/Applications`.
 3. First launch: the package is ad-hoc signed and not notarized, so Gatekeeper may ask for confirmation — right-click the app and choose **Open**, or clear the quarantine attribute with `xattr -cr /Applications/GoodBar.app`.
 4. See [installation and removal](docs/INSTALLATION.md) for details, including the optional fan helper.
@@ -79,7 +79,7 @@ Read the full [privacy and data handling notes](docs/PRIVACY.md) and [security r
 
 ## Project status
 
-0.3.6 / build 9 ships the adaptive menu-bar width, independent 5h/7d quota items, an Apple-grid Dock icon, and the GoodBar rename; see [CHANGELOG.md](CHANGELOG.md) for the full history. Automated checks and GitHub publication are separate statuses, and automated checks do not establish physical Touch Bar presentation, player response, sensor coverage, or fan-write behavior. M1/M2 Touch Bar model examples are based on Apple specifications, not hardware acceptance of this app. Packages are ad-hoc signed and not notarized; check the [Releases page](https://github.com/yihuirui/macos-goodbar/releases) for publication status.
+0.3.6 / build 9 ships the adaptive menu-bar width, independent 5h/7d quota items, an Apple-grid Dock icon, and the GoodBar rename; see [CHANGELOG.md](CHANGELOG.md) for the full history. Automated checks and GitHub publication are separate statuses, and automated checks do not establish physical Touch Bar presentation, player response, sensor coverage, or fan-write behavior. M1/M2 Touch Bar model examples are based on Apple specifications, not hardware acceptance of this app. Packages are ad-hoc signed and not notarized; check the [Releases page](https://github.com/YiClaw/macos-goodbar/releases) for publication status.
 
 ## Contributing
 
