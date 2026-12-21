@@ -19,11 +19,11 @@
 
 GoodBar 是面向 Intel 与 Apple 芯片 Mac 的实验性 macOS 工具。Touch Bar 是否存在取决于具体机型，不能只根据 Intel 或 Apple 芯片架构判断。
 
-> **仓库状态：**源码在公开的 [`macos-goodbar`](https://github.com/yihuirui/macos-goodbar) 仓库维护，预构建安装包附带在 [GitHub Releases](https://github.com/yihuirui/macos-goodbar/releases)。安装包为 ad-hoc 签名，尚未公证。
+> **仓库状态：**源码在公开的 [`macos-goodbar`](https://github.com/YiClaw/macos-goodbar) 仓库维护，预构建安装包附带在 [GitHub Releases](https://github.com/YiClaw/macos-goodbar/releases)。安装包为 ad-hoc 签名，尚未公证。
 
 ## 安装
 
-1. 从[最新 Release](https://github.com/yihuirui/macos-goodbar/releases/latest) 下载 `GoodBar-0.3.6-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。
+1. 从[最新 Release](https://github.com/YiClaw/macos-goodbar/releases/latest) 下载 `GoodBar-0.3.6-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。
 2. 解压后把 `GoodBar.app` 拖入「应用程序」。
 3. 首次启动：安装包为 ad-hoc 签名且未公证，Gatekeeper 可能要求确认——右键点击应用选择**打开**，或用 `xattr -cr /Applications/GoodBar.app` 清除隔离属性。
 4. 细节（含可选风扇辅助服务）见[安装与卸载说明](docs/INSTALLATION.md)。
@@ -79,7 +79,7 @@ Intel 构建请使用 `TEST_ARCH=x86_64` 和 `--arch x86_64`。本机原生构�
 
 ## 项目状态
 
-0.3.6 / build 9 包含菜单栏宽度自适应、5h/7d 额度独立项、Apple 官方网格 Dock 图标以及 GoodBar 改名；完整历史见 [CHANGELOG.md](CHANGELOG.md)。本地检查和 GitHub 发布是不同状态，自动化检查也不能证明实体 Touch Bar 呈现、播放器响应、传感器覆盖或风扇写入效果。M1/M2 Touch Bar 机型举例来自 Apple 技术规格，不代表本应用已在这些设备验收。安装包为 ad-hoc 签名，尚未公证；请查看 [Release 页面](https://github.com/yihuirui/macos-goodbar/releases)了解发布状态。
+0.3.6 / build 9 包含菜单栏宽度自适应、5h/7d 额度独立项、Apple 官方网格 Dock 图标以及 GoodBar 改名；完整历史见 [CHANGELOG.md](CHANGELOG.md)。本地检查和 GitHub 发布是不同状态，自动化检查也不能证明实体 Touch Bar 呈现、播放器响应、传感器覆盖或风扇写入效果。M1/M2 Touch Bar 机型举例来自 Apple 技术规格，不代表本应用已在这些设备验收。安装包为 ad-hoc 签名，尚未公证；请查看 [Release 页面](https://github.com/YiClaw/macos-goodbar/releases)了解发布状态。
 
 ## 参与贡献
 
