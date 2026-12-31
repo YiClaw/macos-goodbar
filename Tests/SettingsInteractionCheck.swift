@@ -35,7 +35,13 @@ private final class StatusBarButtonActionProbe: NSObject {
         let table = views(content).compactMap { $0 as? NSTableView }.first!
         let hasTouchBar = GoodBarDeviceCapabilities.current.touchBarSupported
         let selectedLayoutColumn = hasTouchBar ? 1 : 2
+        let previewColumn = table.tableColumns.firstIndex { $0.identifier.rawValue == "preview" }!
+        let statusColumn = table.tableColumns.firstIndex { $0.identifier.rawValue == "status" }!
         check(table.tableColumns[1].isHidden == !hasTouchBar,"Touch Bar layout column follows detected hardware")
+        let pomodoroRow = manager.catalogKeys.firstIndex(of:TouchBarPluginKey.pomodoro)!
+        table.scrollRowToVisible(pomodoroRow); window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
+        let pomodoroStatus = table.view(atColumn:statusColumn,row:pomodoroRow,makeIfNecessary:true) as! NSTextField
+        check(pomodoroStatus.stringValue.contains("独立菜单栏按钮"),"display management identifies the separate Pomodoro menu-bar button")
         func reachable(_ b:NSView) -> Bool {
             window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
             let point = b.convert(NSPoint(x:b.bounds.midX,y:b.bounds.midY),to:content)
@@ -68,10 +74,10 @@ private final class StatusBarButtonActionProbe: NSObject {
             let old = checkbox.state; checkbox.performClick(nil)
             let expected = checkbox.state
             check(old != expected,"checkbox toggles")
-            let preview = table.view(atColumn:3,row:row,makeIfNecessary:true) as! NSTextField
+            let preview = table.view(atColumn:previewColumn,row:row,makeIfNecessary:true) as! NSTextField
             for _ in 0..<30 { value += 1; settings.render() }
             check(table.view(atColumn:selectedLayoutColumn,row:row,makeIfNecessary:false) === checkbox && checkbox.state == expected,"refresh preserves checkbox object and selection")
-            check(table.view(atColumn:3,row:row,makeIfNecessary:false) === preview && preview.stringValue == "CPU \(value)%","preview updates in place")
+            check(table.view(atColumn:previewColumn,row:row,makeIfNecessary:false) === preview && preview.stringValue == "CPU \(value)%","preview updates in place")
             check(reachable(button("保存显示设置")),"save button receives pointer events")
             button("保存显示设置").performClick(nil)
             let selectedLayoutContainsCPU = hasTouchBar
@@ -98,7 +104,7 @@ private final class StatusBarButtonActionProbe: NSObject {
             try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"\(ProcessInfo.processInfo.environment["TASK_BUILD_DIR"] ?? FileManager.default.temporaryDirectory.path)/settings-\(theme == .darkAqua ? "dark" : "light").png"))
             selectPage("显示项目")
             window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
-            let previewDirectory = URL(fileURLWithPath:"/private/tmp/GoodBar-settings-preview",isDirectory:true)
+            let previewDirectory = dir.appendingPathComponent("settings-preview",isDirectory:true)
             try FileManager.default.createDirectory(at:previewDirectory,withIntermediateDirectories:true)
             func snapshot(_ name:String) throws {
                 let image = content.bitmapImageRepForCachingDisplay(in:content.bounds)!
@@ -117,15 +123,22 @@ private final class StatusBarButtonActionProbe: NSObject {
             for control in views(content).filter({ $0 is NSButton || $0 is NSPopUpButton || $0 is NSSegmentedControl || $0 is NSScrollView }) where !control.isHiddenOrHasHiddenAncestor {
                 check(content.bounds.insetBy(dx:-0.5,dy:-0.5).contains(control.convert(control.bounds,to:content)),"minimum size keeps control inside window: \(theme.rawValue) \(type(of:control))")
             }
+            let filter = views(content).compactMap { $0 as? NSSearchField }.first { $0.identifier?.rawValue == "display-filter" }!
+            let displayScroll = views(content).compactMap { $0 as? NSScrollView }.first { $0.documentView === table }!
+            let filterFrame = filter.convert(filter.bounds,to:content), displayScrollFrame = displayScroll.convert(displayScroll.bounds,to:content)
+            check(content.bounds.insetBy(dx:-0.5,dy:-0.5).contains(filterFrame) && content.bounds.insetBy(dx:-0.5,dy:-0.5).contains(displayScrollFrame),"minimum display layout keeps filter and table inside window: \(theme.rawValue)")
+            check(!filterFrame.intersects(displayScrollFrame.insetBy(dx:0,dy:1)),"minimum display layout does not overlap filter and table: \(theme.rawValue)")
+            let visibleColumnWidth = table.tableColumns.filter { !$0.isHidden }.reduce(CGFloat.zero) { $0 + $1.width }
+            check(visibleColumnWidth <= displayScroll.contentView.bounds.width + 1,"minimum display layout keeps all columns within table viewport: \(theme.rawValue)")
             let formLabels = views(content).compactMap { $0 as? NSTextField }.filter { ["Touch Bar 模式","菜单栏宽度","CPU 温度来源","Devin 额度"].contains($0.stringValue) }
             check(formLabels.count == 4 && Set(formLabels.map { Int(round($0.convert($0.bounds,to:content).maxX)) }).count == 1,"form labels are right-aligned in one column: \(theme.rawValue)")
-            let formControls = [views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles == ["Auto","On","Off"] }!, views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles == ["自动","紧凑","标准","完整"] }!, views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.count == 1 || $0.itemTitles.contains { $0.contains("CPU") } && !$0.itemTitles.contains("自动") }!]
+            let formControls = [views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles == ["Auto","On","Off"] }!, views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles == ["自动","智能","紧凑","标准","完整"] }!, views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.count == 1 || $0.itemTitles.contains { $0.contains("CPU") } && !$0.itemTitles.contains("自动") }!]
             check(Set(formControls.map { Int(round($0.convert($0.bounds,to:content).minX)) }).count == 1,"form controls are left-aligned in one column: \(theme.rawValue)")
             let saveFrame = button("保存显示设置").convert(button("保存显示设置").bounds,to:content)
             check(abs(content.bounds.maxX - 20 - saveFrame.maxX) < 1.5,"save button is right-aligned to the 20pt margin: \(theme.rawValue)")
             window.setFrame(originalFrame,display:true); window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
         }
-        let detailsDirectory = URL(fileURLWithPath:"/private/tmp/GoodBar-dash-preview",isDirectory:true)
+        let detailsDirectory = dir.appendingPathComponent("dashboard-preview",isDirectory:true)
         try FileManager.default.createDirectory(at:detailsDirectory,withIntermediateDirectories:true)
         let detailsOriginalFrame = window.frame
         func detailsLayoutCheck(_ size:NSSize,_ label:String,_ theme:NSAppearance.Name) throws {
@@ -210,13 +223,17 @@ private final class StatusBarButtonActionProbe: NSObject {
         // 菜单栏宽度档位：纯逻辑映射 + 设置窗口控件与持久化联动。
         check(GoodBarRuntimeConfiguration.menuBarWidthMode() == .auto,"menu bar width defaults to auto")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:2560,mode:.auto) == nil,"auto keeps the legacy full layout on wide displays")
+        check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:2560,mode:.smart) == nil,"smart keeps the legacy full layout on wide displays")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1720,mode:.auto) == 340,"auto picks the standard tier on mid-size displays")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1512,mode:.auto) == 220,"auto picks the compact tier on small displays")
+        check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1720,mode:.smart) == GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1720,mode:.auto),"smart follows the auto width tier on mid-size displays")
+        check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1512,mode:.smart) == GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1512,mode:.auto),"smart follows the auto width tier on small displays")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:nil,mode:.auto) == nil,"auto falls back to the full layout without screen metrics")
+        check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:nil,mode:.smart) == GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:nil,mode:.auto),"smart follows the auto fallback without screen metrics")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:1512,mode:.full) == nil,"manual full tier keeps the legacy layout")
         check(GoodBarRuntimeConfiguration.preferredSummaryWidth(forScreenWidth:2560,mode:.compact) == 220,"manual compact tier overrides the screen heuristic")
         let widthPopup = views(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains("紧凑") }!
-        check(widthPopup.itemTitles == ["自动","紧凑","标准","完整"],"menu bar width control exposes the four tiers")
+        check(widthPopup.itemTitles == ["自动","智能","紧凑","标准","完整"],"menu bar width control exposes smart and manual tiers")
         func chooseMenuBarWidth(_ title:String) {
             widthPopup.selectItem(withTitle:title)
             if let action = widthPopup.action { NSApp.sendAction(action,to:widthPopup.target,from:widthPopup) }
@@ -224,9 +241,95 @@ private final class StatusBarButtonActionProbe: NSObject {
         chooseMenuBarWidth("紧凑")
         check(GoodBarRuntimeConfiguration.menuBarWidthMode() == .compact,"choosing a tier persists immediately")
         check(views(content).compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("菜单栏宽度已保存") },"width change reports the immediate effect")
+        chooseMenuBarWidth("智能")
+        check(GoodBarRuntimeConfiguration.menuBarWidthMode() == .smart,"choosing smart persists immediately")
         chooseMenuBarWidth("自动")
         check(GoodBarRuntimeConfiguration.menuBarWidthMode() == .auto,"switching back to auto persists")
         UserDefaults.standard.removeObject(forKey:GoodBarRuntimeConfiguration.menuBarWidthModeDefaultsKey)
+
+        // Filtered edits keep the full catalog ordering and the saved positions
+        // of disabled scripts; Touch Bar status reflects the launch-time mode.
+        let scriptConfigURL = dir.appendingPathComponent("disabled-script-plugins.json")
+        let scriptOrder = ["script.example", TouchBarPluginKey.gptUsage, MetricID.cpu.rawValue]
+        let scriptMenuOrder = ["script.example", TouchBarPluginKey.todayTokens, TouchBarPluginKey.pomodoro]
+        let scriptCatalogOrder = ["script.example", TouchBarPluginKey.gptUsage, TouchBarPluginKey.todayTokens, TouchBarPluginKey.pomodoro, MetricID.cpu.rawValue]
+        let scriptFixture: [String:Any] = [
+            "version":2,
+            "order":scriptOrder,
+            "menuOrder":scriptMenuOrder,
+            "catalogOrder":scriptCatalogOrder,
+            "cpuTemperatureKey":CoreTemperature.selection,
+            "coreTemperatureDisplayVersion":1,
+            "agentSpeedVersion":2,
+            "quotaSplitVersion":1,
+            "workbuddyMonitorRemovalVersion":1,
+            "scripts":[["id":"example","name":"暂停脚本","script":"echo fixture","refreshSeconds":30,"enabled":false]],
+        ]
+        try JSONSerialization.data(withJSONObject:scriptFixture,options:[.prettyPrinted,.sortedKeys]).write(to:scriptConfigURL)
+        let scriptManager = TouchBarPluginManager(configurationURL:scriptConfigURL)
+        let scriptCatalogBefore = scriptManager.catalogKeys
+        check(!scriptManager.visibleKeys.contains("script.example") && !scriptManager.menuKeys.contains("script.example"),"disabled script is inactive in both display locations")
+        check(scriptManager.configuration.order.contains("script.example") && scriptManager.configuration.menuOrder?.contains("script.example") == true,"disabled script placement remains saved in both locations")
+        let scriptCapabilities = GoodBarDeviceCapabilities(modelIdentifier:"MacBookPro16,1",processArchitecture:"arm64",hostSupportsArm64:true,processTranslated:false)
+        let scriptSettings = MonitorSettingsWindow(manager:scriptManager,monitor:monitor,preview:{_ in "--"},didSave:{},capabilities:scriptCapabilities,touchBarMode:.off)
+        let scriptWindow = scriptSettings.window!, scriptContent = scriptWindow.contentView!
+        scriptWindow.orderFront(nil); scriptWindow.layoutIfNeeded(); scriptContent.layoutSubtreeIfNeeded()
+        let scriptTable = views(scriptContent).compactMap { $0 as? NSTableView }.first { $0.identifier?.rawValue == "display-table" }!
+        let scriptFilter = views(scriptContent).compactMap { $0 as? NSSearchField }.first { $0.identifier?.rawValue == "display-filter" }!
+        let scriptTableMenuColumn = scriptTable.tableColumns.firstIndex { $0.identifier.rawValue == "menu" }!
+        let scriptTableStatusColumn = scriptTable.tableColumns.firstIndex { $0.identifier.rawValue == "status" }!
+        func setScriptFilter(_ value:String) {
+            scriptFilter.stringValue = value
+            if let action = scriptFilter.action { NSApp.sendAction(action,to:scriptFilter.target,from:scriptFilter) }
+            scriptWindow.layoutIfNeeded(); scriptContent.layoutSubtreeIfNeeded()
+        }
+        setScriptFilter("暂停脚本")
+        check(scriptTable.numberOfRows == 1,"filter narrows the display table to the matching plugin")
+        let disabledStatus = scriptTable.view(atColumn:scriptTableStatusColumn,row:0,makeIfNecessary:true) as! NSTextField
+        check(disabledStatus.stringValue.contains("脚本停用") && disabledStatus.stringValue.contains("插件页"),"disabled script status points to the Plugins page")
+        let scriptBarColumn = scriptTable.tableColumns.firstIndex { $0.identifier.rawValue == "bar" }!
+        let scriptBarCheck = scriptSettings.tableView(scriptTable,viewFor:scriptTable.tableColumns[scriptBarColumn],row:0) as! NSButton
+        let scriptMenuCheck = scriptSettings.tableView(scriptTable,viewFor:scriptTable.tableColumns[scriptTableMenuColumn],row:0) as! NSButton
+        check(!scriptBarCheck.isEnabled && scriptBarCheck.state == .on,"disabled script keeps its Touch Bar placement visible but locked")
+        check(!scriptMenuCheck.isEnabled && scriptMenuCheck.state == .on,"disabled script keeps its menu placement visible but locked")
+        setScriptFilter("今日词元")
+        check(scriptTable.numberOfRows == 1,"filter can select an enabled item for editing")
+        let todayTokensRow = scriptTable.view(atColumn:scriptTableMenuColumn,row:0,makeIfNecessary:true) as! NSButton
+        check(todayTokensRow.state == .on && todayTokensRow.isEnabled,"enabled item remains editable while filtered")
+        todayTokensRow.performClick(nil)
+        check(todayTokensRow.state == .off,"filtered enabled row can hide one location")
+        (views(scriptContent).compactMap { $0 as? NSButton }.first { $0.title == "保存显示设置" }!).performClick(nil)
+        check(scriptManager.configuration.order == scriptOrder && scriptManager.configuration.menuOrder == ["script.example",TouchBarPluginKey.pomodoro],"saving while filtered preserves remaining plugin position order")
+        check(scriptManager.configuration.catalogOrder == scriptCatalogBefore,"saving while filtered preserves full catalog order")
+        check(!scriptManager.visibleKeys.contains("script.example") && !scriptManager.menuKeys.contains("script.example"),"saving filtered display settings does not enable the disabled script")
+        let savedTodayTokens = scriptTable.view(atColumn:scriptTableMenuColumn,row:0,makeIfNecessary:true) as! NSButton
+        check(savedTodayTokens.state == .off,"after save the filtered checkbox reflects the persisted selection")
+        setScriptFilter("停用")
+        check(scriptTable.numberOfRows == 1,"status search also finds disabled scripts")
+        let disabledMenuAfterSave = scriptSettings.tableView(scriptTable,viewFor:scriptTable.tableColumns[scriptTableMenuColumn],row:0) as! NSButton
+        check(!disabledMenuAfterSave.isEnabled && disabledMenuAfterSave.state == .on,"saved disabled-script placement remains selected and locked")
+        setScriptFilter("")
+        check(scriptTable.numberOfRows == scriptManager.catalogKeys.count,"clearing the filter restores the complete catalog")
+        let launchDisabledCPU = scriptManager.catalogKeys.firstIndex(of:MetricID.cpu.rawValue)!
+        let scriptTableColumns = scriptTable.tableColumns
+        let scriptStatus = scriptTable.view(atColumn:scriptTableStatusColumn,row:launchDisabledCPU,makeIfNecessary:true) as! NSTextField
+        check(!scriptStatus.stringValue.contains("生效：Touch Bar"),"Touch Bar mode off at launch is not reported as effective")
+        if scriptCapabilities.resolveTouchBarMode(.on).enabled {
+            let modeChoice = views(scriptContent).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles == ["Auto","On","Off"] }!
+            modeChoice.selectItem(withTitle:"On")
+            if let action = modeChoice.action { NSApp.sendAction(action,to:modeChoice.target,from:modeChoice) }
+            let pendingStatus = scriptTable.view(atColumn:scriptTableStatusColumn,row:launchDisabledCPU,makeIfNecessary:true) as! NSTextField
+            check(pendingStatus.stringValue.contains("重启后生效") && !pendingStatus.stringValue.contains("生效：Touch Bar"),"changing Touch Bar mode is marked pending restart")
+        }
+        scriptWindow.setContentSize(scriptWindow.minSize); scriptWindow.layoutIfNeeded(); scriptContent.layoutSubtreeIfNeeded()
+        let scriptScroll = views(scriptContent).compactMap { $0 as? NSScrollView }.first { $0.documentView === scriptTable }!
+        let scriptFilterFrame = scriptFilter.convert(scriptFilter.bounds,to:scriptContent)
+        let scriptScrollFrame = scriptScroll.convert(scriptScroll.bounds,to:scriptContent)
+        check(scriptContent.bounds.insetBy(dx:-0.5,dy:-0.5).contains(scriptFilterFrame) && scriptContent.bounds.insetBy(dx:-0.5,dy:-0.5).contains(scriptScrollFrame),"minimum settings window keeps filtered controls inside its content")
+        check(!scriptFilterFrame.intersects(scriptScrollFrame.insetBy(dx:0,dy:1)),"minimum settings window does not overlap filter and table")
+        let scriptVisibleColumnWidth = scriptTableColumns.filter { !$0.isHidden }.reduce(CGFloat.zero) { $0 + $1.width }
+        check(scriptVisibleColumnWidth <= scriptScroll.contentView.bounds.width + 1,"minimum settings window keeps display columns within the viewport")
+        scriptWindow.close()
 
         // 额度拆分：5h 沿用 gpt.usage，7d 以独立键出现在目录与默认菜单里。
         // 用全新配置验证迁移默认值，不受本测试前序保存动作影响。

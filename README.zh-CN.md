@@ -2,7 +2,7 @@
 
 # GoodBar
 
-**版本 0.3.6 · build 9 · 实验预览版**
+**版本 0.6.5 · build 24 · 实验预览版**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%2013%2B-lightgrey)](docs/COMPATIBILITY.md)
@@ -23,24 +23,29 @@ GoodBar 是面向 Intel 与 Apple 芯片 Mac 的实验性 macOS 工具。Touch B
 
 ## 安装
 
-1. 从[最新 Release](https://github.com/YiClaw/macos-goodbar/releases/latest) 下载 `GoodBar-0.3.6-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。
+1. 从[最新 Release](https://github.com/YiClaw/macos-goodbar/releases/latest) 下载 `GoodBar-<version>-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。
 2. 解压后把 `GoodBar.app` 拖入「应用程序」。
 3. 首次启动：安装包为 ad-hoc 签名且未公证，Gatekeeper 可能要求确认——右键点击应用选择**打开**，或用 `xattr -cr /Applications/GoodBar.app` 清除隔离属性。
 4. 细节（含可选风扇辅助服务）见[安装与卸载说明](docs/INSTALLATION.md)。
 
 ## 功能
 
+- **智能菜单栏** 打开「设置 → 显示项目 → 菜单栏宽度」，选择「智能」。番茄钟空闲时只留 🍅，运行或暂停时显示时间。菜单栏空间不足时优先保留额度。新鲜的额度读数降到 20% 时显示 🟠，降到 10% 时显示 🔴。已选温度在正常范围内收起，达到警告阈值或失去有效读数时重新参与显示。
+- **按需运行** 只在 Touch Bar 上勾选的项目会保留配置。当前 Mac 未启用 Touch Bar 时，这些选择不会触发额外的脚本、Token 统计、Devin 配额、测速或传感器轮询。主窗口和状态详情按需读取所用的数据。隐藏番茄钟不会中断正在进行的专注。
+
 - **菜单栏宽度自适应：**摘要按屏幕逻辑宽度自动选择紧凑、标准或完整档位；也可在设置里按机器固定「紧凑 / 标准 / 完整」，保存后立即生效。
 - **状态详情：**菜单栏摘要按保存顺序显示勾选的项目，空间不足时显示溢出标记。左键查看额度和重置时间、复制今日 Token 完整数值、按需测速或查看可用的系统读数。右键或点面板底部的「更多」打开操作菜单。脚本在「设置 → 插件」管理，在「诊断与恢复」重新加载。
-- **额度独立项：**5 小时与 7 天两个额度窗口拆分为两个独立项，可分别勾选 Touch Bar 与菜单栏摘要；每项只显示自己窗口的数值。
+- **GPT/Codex 额度。** 左键点 GoodBar 菜单栏图标，查看本机 Magpie 提供的各账号。每个账号显示 5 小时和 7 天剩余百分比、重置时间及读数时间。菜单栏已启用任一 Codex 额度项时，紧凑显示所选账号的两个窗口。账号选择仅影响 GoodBar 展示。
+- **额度管理。** 从 GoodBar 应用菜单或菜单栏图标的右键菜单打开一级「额度…」。左键弹层可刷新单个或全部 GPT/Codex 账号，展开其他工具额度可查看已配置的 WorkBuddy 和 OpenCode Go。后台刷新默认关闭，可启用并保存刷新间隔。[AI 工具数据说明](docs/PRIVACY.md#ai-tools)
+- **WorkBuddy 多账号管理。** 在「AI 额度面板」点击「管理账号与额度…」。在国内版或国际版分组点「添加账号…」，在官方浏览器页面选择账号。点行内「刷新」只查询该账号，顶部「全部刷新」查询全部工具。登录失效时点「重新授权…」，清除本机记录时点「移除…」。[WorkBuddy 数据说明](docs/PRIVACY.md#workbuddy-accounts)
 - **应用图标与 Dock：**恢复原版黑色点赞图标。Touch Bar 和仅菜单模式都会在 Dock 中显示应用；点击 Dock 图标可重新打开主窗口，应用菜单可直接进入显示设置。
 - **系统控制：**轻点 Touch Bar 项目打开原生控制面板；长按可直接切换静音。面板提供主输出音量滑块、静音、播放/暂停和正在运行的应用列表。播放/暂停发送 macOS 系统定义的媒体事件。点击该按钮需要“辅助功能”权限；macOS 会请求授权，未授权时面板提供打开辅助功能设置的入口。播放器可能不响应该事件，且尚未在实体目标 Mac 上验收播放控制效果。
-- **AI 活动：**显示从本地近期 rollout 记录读取的 Codex 额度、通过 OpenToken 获取的可选 Token 总量、从近期本地会话事件估算的 AI 输出速度（默认不常驻监测：可在状态详情页点“测速”按需测一次，或在设置 → 显示项目 中勾选“AI 速度”后在 Touch Bar 和/或菜单栏常驻显示）。Codex rollout 更新可能延迟，因此额度数据可能过时。另有可选的“Devin 7d 额度”项，显示 Devin 桌面版在本地缓存的 7 天余量；在菜单栏显示为 Devin 图标加百分比，默认关闭（设置 → 显示项目 中勾选），数据新鲜度取决于 Devin 应用本身。另有默认关闭的“联网查询 Devin 额度”设置（同一页面，需确认）：开启后会读取 Devin 桌面版保存在本机的登录令牌，每 5 分钟向 Devin 官方服务器请求实时余量，失败时退回读取本地缓存，详见 `docs/PRIVACY.md`。
+- **AI 活动。** 通过 OpenToken 获取可选的 Token 总量，从近期本地会话事件估算 AI 输出速度。可在状态详情点「测速」按需测一次，也可在「设置 → 显示项目」勾选「AI 速度」，在 Touch Bar 或菜单栏常驻显示。可选的「Devin 7d 额度」显示 Devin 桌面版缓存的 7 天余量，在菜单栏显示为 Devin 图标加百分比，默认关闭。「联网查询 Devin 额度」需要单独确认，默认关闭。启用后每 5 分钟使用已存于本机的 Devin 登录令牌查询 Devin 官方服务器，失败时继续使用缓存。[本机数据说明](docs/PRIVACY.md#local-information-the-app-reads)
 - **Touch Bar 模式：**可选 **Auto**、**On**、**Off**。没有已保存设置时默认 Auto：仅在识别到受支持机型时启用 Touch Bar，已知不支持或未知机型使用仅菜单模式。On 不能在没有 Touch Bar 的设备上生成硬件；Off 使用仅菜单模式。更改后需重启应用生效。新偏好键 `touchBarMode` 优先；旧版 0.1 的 `touchBarEnabled=true` 映射为 On，`false` 映射为 Off。
 - **系统状态：**显示 CPU、内存、压力和可读取的温度。Apple 芯片上的 CPU 温度来自系统 thermal zone 读数，不是物理 CPU 核心温度；部分设备可能没有可用读数。
 - **风扇控制：**可选的特权辅助服务为实验性功能，仅在 GoodBar 确认以原生 Intel 架构运行时可用。真实目标设备上的风扇写入尚未验证。Apple 芯片仅在可用时读取风扇状态；arm64 包不包含或安装风扇辅助服务。
 - **AI 与 System 布局：**内置预设使用 `goodbar-layout` schema v2，分别保存 Touch Bar 和菜单布局。仍支持导入 v1 仅含栏布局的预设，并将布局迁移到两处。预设不能执行脚本或更改风扇设置。
-- **仅菜单模式：**保留菜单栏应用、受支持的 AI 集成和系统监控；默认不启动或显示番茄钟。
+- **番茄钟** 在没有 Touch Bar 或关闭 Touch Bar 时也能使用。在「设置 → 显示项目」里勾选「番茄钟」的「菜单栏摘要」并保存。倒计时是独立的菜单栏按钮，位置由 macOS 管理，左键点它可开始、暂停或继续。右键点 GoodBar 可重置、开始短休息或长休息、设置结束提醒。
 
 全局 Touch Bar 呈现和硬件传感器使用 macOS 私有接口，行为可能随 macOS 版本及设备变化。本项目不是稳定、功能齐全的 BetterTouchTool（BTT）替代品。我们研究过 HapticKey 的思路，但**没有集成**其触觉 API；GoodBar 不承诺 Touch Bar 或触控板触觉反馈。
 
@@ -79,7 +84,7 @@ Intel 构建请使用 `TEST_ARCH=x86_64` 和 `--arch x86_64`。本机原生构�
 
 ## 项目状态
 
-0.3.6 / build 9 包含菜单栏宽度自适应、5h/7d 额度独立项、Apple 官方网格 Dock 图标以及 GoodBar 改名；完整历史见 [CHANGELOG.md](CHANGELOG.md)。本地检查和 GitHub 发布是不同状态，自动化检查也不能证明实体 Touch Bar 呈现、播放器响应、传感器覆盖或风扇写入效果。M1/M2 Touch Bar 机型举例来自 Apple 技术规格，不代表本应用已在这些设备验收。安装包为 ad-hoc 签名，尚未公证；请查看 [Release 页面](https://github.com/YiClaw/macos-goodbar/releases)了解发布状态。
+0.6.5 build 24 为源码预览版。要使用本版功能，请从源码构建或确认安装包的版本号。完整历史见 [CHANGELOG.md](CHANGELOG.md)。本地检查和 GitHub 发布是不同状态，自动化检查也不能证明实体 Touch Bar 呈现、播放器响应、传感器覆盖或风扇写入效果。M1/M2 Touch Bar 机型举例来自 Apple 技术规格，不代表本应用已在这些设备验收。安装包为 ad-hoc 签名，尚未公证；请查看 [Release 页面](https://github.com/YiClaw/macos-goodbar/releases)了解发布状态。
 
 ## 参与贡献
 
@@ -87,4 +92,4 @@ Intel 构建请使用 `TEST_ARCH=x86_64` 和 `--arch x86_64`。本机原生构�
 
 ## 许可证
 
-GoodBar 原创贡献按 MIT License 提供，见 [LICENSE](LICENSE)。源自 Stats 的 AppleSMC 代码保留独立 MIT 归属，见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 和 [Licenses/Stats-MIT.txt](Licenses/Stats-MIT.txt)。项目许可证不会自动重新许可第三方材料。
+GoodBar 原创贡献按 MIT License 提供，见 [LICENSE](LICENSE)。源自 Stats 的 AppleSMC 代码保留独立 MIT 归属，见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 和 [Licenses/Stats-MIT.txt](Licenses/Stats-MIT.txt)。改写的 `codex-model-switch` 核验规则保留其 MIT 许可声明，见 [Licenses/codex-model-switch-MIT.txt](Licenses/codex-model-switch-MIT.txt)。项目许可证不会自动重新许可第三方材料。

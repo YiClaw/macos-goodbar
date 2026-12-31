@@ -13,6 +13,14 @@ import GoodBar
 import SystemMonitoring
 
 @MainActor final class DisplayTests {
+    private func waitUntil(timeout:Double = 2,_ condition:() -> Bool) async -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds:25_000_000)
+        }
+        return condition()
+    }
     func testOldConfigurationMigratesWithoutLosingScriptsOrUnknownFields() async throws {
         try await MainActor.run {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -188,6 +196,180 @@ import SystemMonitoring
             XCTAssertEqual(manager.selectedCPUTemperatureKey,"cpu.coreMax")
         }
     }
+    func testActiveKeysRespectHardwareModeAndSaveDisplayKeepsDisabledSelections() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let file = dir.appendingPathComponent("plugins.json")
+        let original: [String:Any] = [
+            "version":2,"coreTemperatureDisplayVersion":1,"agentSpeedVersion":2,"quotaSplitVersion":1,"workbuddyMonitorRemovalVersion":1,
+            "order":["system.cpu","script.disabledBar","script.shared","system.memory","future.metric"],
+            "menuOrder":["script.menu","script.disabledMenu","script.shared","gpt.usage"],
+            "catalogOrder":["system.cpu","script.disabledBar","script.shared"],
+            "scripts":[
+                ["id":"menu","name":"Menu","script":"/tmp/menu.sh","enabled":true],
+                ["id":"shared","name":"Shared","script":"/tmp/shared.sh","enabled":true],
+                ["id":"disabledBar","name":"Disabled Bar","script":"/tmp/disabled-bar.sh","enabled":false,"futurePluginField":"keep-bar"],
+                ["id":"disabledMenu","name":"Disabled Menu","script":"/tmp/disabled-menu.sh","enabled":false],
+            ],
+            "futureSetting":["preserve":true],
+        ]
+        let originalData = try JSONSerialization.data(withJSONObject:original,options:[.sortedKeys])
+        try originalData.write(to:file)
+        let manager = TouchBarPluginManager(configurationURL:file)
+
+        XCTAssertEqual(manager.activeKeys(touchBarEnabled:false),["script.menu","script.shared","gpt.usage"])
+        XCTAssertEqual(manager.activeKeys(touchBarEnabled:true),["script.menu","script.shared","gpt.usage","system.cpu","system.memory"])
+        XCTAssertEqual(manager.configuration.order,["system.cpu","script.disabledBar","script.shared","system.memory","future.metric"])
+        XCTAssertEqual(try Data(contentsOf:file),originalData)
+
+        try manager.saveDisplay(
+            order:["system.cpu","script.shared","system.memory"],
+            menuOrder:["script.menu","script.shared","gpt.usage"],
+            catalogOrder:manager.catalogKeys,
+            cpuTemperatureKey:CoreTemperature.selection
+        )
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:file)) as? [String:Any])
+        XCTAssertEqual(saved["order"] as? [String],["system.cpu","script.disabledBar","script.shared","system.memory","future.metric"])
+        XCTAssertEqual(saved["menuOrder"] as? [String],["script.menu","script.disabledMenu","script.shared","gpt.usage"])
+        XCTAssertEqual(saved["futureSetting"] as? [String:Bool],["preserve":true])
+        XCTAssertEqual((saved["scripts"] as? [[String:Any]])?.first { $0["id"] as? String == "disabledBar" }?["futurePluginField"] as? String,"keep-bar")
+    }
+    func testRuntimeLookupBeforeStartDoesNotExecuteInactiveOrHiddenScripts() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let file = dir.appendingPathComponent("plugins.json")
+        let marker = dir.appendingPathComponent("ran")
+        let script = dir.appendingPathComponent("selected.sh")
+        try Data("printf 'ran' > '\(marker.path)'\n".utf8).write(to:script)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:script.path)
+        let original: [String:Any] = [
+            "version":2,"coreTemperatureDisplayVersion":1,"agentSpeedVersion":2,"quotaSplitVersion":1,"workbuddyMonitorRemovalVersion":1,
+            "order":["script.selected","script.disabled"],"menuOrder":[],"catalogOrder":["script.selected","script.disabled","script.unselected"],
+            "scripts":[
+                ["id":"selected","name":"Selected","script":script.path,"actionScript":script.path,"enabled":true],
+                ["id":"disabled","name":"Disabled","script":script.path,"enabled":false],
+                ["id":"unselected","name":"Unselected","script":script.path,"enabled":true],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject:original).write(to:file)
+        let manager = TouchBarPluginManager(configurationURL:file)
+        let selectedIdentifier = try XCTUnwrap(manager.identifier(for:"script.selected"))
+        let selectedRuntime = try XCTUnwrap(manager.runtime(for:selectedIdentifier))
+        selectedRuntime.handleTouchBarAction()
+        manager.refreshScripts()
+        XCTAssertNil(manager.runtime(for:try XCTUnwrap(manager.identifier(for:"script.disabled"))))
+        XCTAssertNil(manager.runtime(for:try XCTUnwrap(manager.identifier(for:"script.unselected"))))
+        try await Task.sleep(nanoseconds:150_000_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:marker.path))
+
+        manager.start(touchBarEnabled:false)
+        selectedRuntime.handleTouchBarAction()
+        try await Task.sleep(nanoseconds:150_000_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:marker.path))
+        manager.start(touchBarEnabled:true)
+        let didRun = await waitUntil { FileManager.default.fileExists(atPath:marker.path) }
+        XCTAssertTrue(didRun)
+        manager.stop()
+    }
+    func testScriptLifecycleUsesEffectiveKeysAndRejectsStaleCallbacks() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let file = dir.appendingPathComponent("plugins.json")
+        var logs: [String:URL] = [:]
+        var definitions: [[String:Any]] = []
+        for id in ["menu","bar","shared","disabled"] {
+            let log = dir.appendingPathComponent("\(id).log")
+            let script = dir.appendingPathComponent("\(id).sh")
+            logs[id] = log
+            try Data("printf 'run\\n' >> '\(log.path)'\n".utf8).write(to:script)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:script.path)
+            definitions.append(["id":id,"name":id,"script":script.path,"refreshSeconds":30,"enabled":id != "disabled"])
+        }
+        let original: [String:Any] = [
+            "version":2,"coreTemperatureDisplayVersion":1,"agentSpeedVersion":2,"quotaSplitVersion":1,"workbuddyMonitorRemovalVersion":1,
+            "order":["script.bar","script.shared","script.disabled"],
+            "menuOrder":["script.menu","script.shared","script.disabled"],
+            "catalogOrder":["script.menu","script.bar","script.shared","script.disabled"],"scripts":definitions,
+        ]
+        try JSONSerialization.data(withJSONObject:original).write(to:file)
+        let manager = TouchBarPluginManager(configurationURL:file)
+        func count(_ id:String) -> Int {
+            guard let log = logs[id], let value = try? String(contentsOf:log,encoding:.utf8) else { return 0 }
+            return value.split(whereSeparator:\.isNewline).count
+        }
+
+        manager.start(touchBarEnabled:false)
+        var didStart = await waitUntil { count("menu") == 1 && count("shared") == 1 }
+        XCTAssertTrue(didStart)
+        XCTAssertEqual(count("bar"),0)
+        XCTAssertEqual(count("disabled"),0)
+        manager.start(touchBarEnabled:false)
+        try await Task.sleep(nanoseconds:100_000_000)
+        XCTAssertEqual(count("menu"),1)
+        XCTAssertEqual(count("shared"),1)
+
+        manager.start(touchBarEnabled:true)
+        didStart = await waitUntil { count("bar") == 1 }
+        XCTAssertTrue(didStart)
+        manager.start(touchBarEnabled:true)
+        try await Task.sleep(nanoseconds:100_000_000)
+        XCTAssertEqual(count("menu"),1)
+        XCTAssertEqual(count("shared"),1)
+        XCTAssertEqual(count("bar"),1)
+
+        manager.start(touchBarEnabled:false)
+        manager.refreshScripts()
+        didStart = await waitUntil { count("menu") == 2 && count("shared") == 2 }
+        XCTAssertTrue(didStart)
+        XCTAssertEqual(count("bar"),1)
+        XCTAssertEqual(count("disabled"),0)
+        try manager.saveDisplay(order:["script.bar"],menuOrder:[],catalogOrder:manager.catalogKeys,cpuTemperatureKey:CoreTemperature.selection)
+        manager.refreshScripts()
+        try await Task.sleep(nanoseconds:120_000_000)
+        XCTAssertEqual(count("menu"),2)
+        XCTAssertEqual(count("shared"),2)
+
+        var external = try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:file)) as? [String:Any])
+        external["order"] = ["script.bar"]
+        external["menuOrder"] = []
+        try JSONSerialization.data(withJSONObject:external).write(to:file)
+        XCTAssertNil(manager.reload())
+        manager.refreshScripts()
+        try await Task.sleep(nanoseconds:120_000_000)
+        XCTAssertEqual(count("bar"),1)
+        manager.start(touchBarEnabled:true)
+        didStart = await waitUntil { count("bar") == 2 }
+        XCTAssertTrue(didStart)
+        manager.stop()
+
+        let staleFile = dir.appendingPathComponent("stale-plugins.json")
+        let started = dir.appendingPathComponent("stale-started")
+        let completed = dir.appendingPathComponent("stale-completed")
+        let slowScript = dir.appendingPathComponent("slow.sh")
+        try Data("printf 'started' > '\(started.path)'\nsleep 0.5\nprintf 'completed' > '\(completed.path)'\nprintf 'finished'\n".utf8).write(to:slowScript)
+        try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:slowScript.path)
+        let slowConfiguration: [String:Any] = [
+            "version":2,"coreTemperatureDisplayVersion":1,"agentSpeedVersion":2,"quotaSplitVersion":1,"workbuddyMonitorRemovalVersion":1,
+            "order":["script.slow"],"menuOrder":["script.slow"],"catalogOrder":["script.slow"],
+            "scripts":[["id":"slow","name":"Slow","script":slowScript.path,"enabled":true]],
+        ]
+        try JSONSerialization.data(withJSONObject:slowConfiguration).write(to:staleFile)
+        let staleManager = TouchBarPluginManager(configurationURL:staleFile)
+        var changes = 0
+        staleManager.onChange = { changes += 1 }
+        staleManager.start(touchBarEnabled:false)
+        let didStartSlowScript = await waitUntil { FileManager.default.fileExists(atPath:started.path) }
+        XCTAssertTrue(didStartSlowScript)
+        try staleManager.saveDisplay(order:[],menuOrder:[],catalogOrder:staleManager.catalogKeys,cpuTemperatureKey:CoreTemperature.selection)
+        let changeCountAfterStop = changes
+        try await Task.sleep(nanoseconds:700_000_000)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:completed.path))
+        XCTAssertEqual(changes,changeCountAfterStop)
+        staleManager.stop()
+    }
     func testSettingsWindowBuildsWithAllColumnsAndRows() async throws {
         try await MainActor.run {
             _ = NSApplication.shared
@@ -202,7 +384,7 @@ import SystemMonitoring
                 if let table = view as? NSTableView { return [table] }; return view.subviews.flatMap(tables)
             }
             let table = try XCTUnwrap(tables(content).first)
-            XCTAssertEqual(table.numberOfColumns,4); XCTAssertEqual(table.numberOfRows,manager.allKeys.count)
+            XCTAssertEqual(table.numberOfColumns,5); XCTAssertEqual(table.numberOfRows,manager.allKeys.count)
             XCTAssertTrue(manager.catalogKeys.contains(MetricID.cpuTemperature.rawValue))
             window.layoutIfNeeded(); content.layoutSubtreeIfNeeded()
             @MainActor func buttons(_ view:NSView) -> [NSButton] {
@@ -277,5 +459,8 @@ try await suite.testWorkBuddyStatusLeavesSavedLayoutsOnce(); print("PASS: testWo
 try await suite.testFreshConfigurationHasNoAgentSpeedButCatalogsIt(); print("PASS: testFreshConfigurationHasNoAgentSpeedButCatalogsIt")
 try await suite.testMalformedConfigurationDoesNotReplaceLastGoodState(); print("PASS: testMalformedConfigurationDoesNotReplaceLastGoodState")
 try await suite.testBackupCanBeRestored(); print("PASS: testBackupCanBeRestored")
+try await suite.testActiveKeysRespectHardwareModeAndSaveDisplayKeepsDisabledSelections(); print("PASS: active keys and disabled selection preservation")
+try await suite.testRuntimeLookupBeforeStartDoesNotExecuteInactiveOrHiddenScripts(); print("PASS: pre-start runtime lookup stays inactive")
+try await suite.testScriptLifecycleUsesEffectiveKeysAndRejectsStaleCallbacks(); print("PASS: effective script lifecycle and stale callbacks")
 try await suite.testSettingsWindowBuildsWithAllColumnsAndRows(); print("PASS: testSettingsWindowBuildsWithAllColumnsAndRows")
 } }

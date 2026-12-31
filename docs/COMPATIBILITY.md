@@ -1,6 +1,6 @@
 # Hardware and display modes
 
-GoodBar 0.3.6 targets Intel `x86_64` and Apple silicon `arm64` Macs running macOS 13 or later. A Mac's CPU architecture does not tell you whether it has a Touch Bar. Apple lists the Touch Bar on the [13-inch MacBook Pro with M1 (2020)](https://support.apple.com/en-us/111893) and the [13-inch MacBook Pro with M2 (2022)](https://support.apple.com/en-us/111869), among other models. This is evidence that Apple silicon and Touch Bar can coexist; it is not a compatibility guarantee for every Apple silicon Mac.
+GoodBar 0.6.5 targets Intel `x86_64` and Apple silicon `arm64` Macs running macOS 13 or later. A Mac's CPU architecture does not tell you whether it has a Touch Bar. Apple lists the Touch Bar on the [13-inch MacBook Pro with M1 (2020)](https://support.apple.com/en-us/111893) and the [13-inch MacBook Pro with M2 (2022)](https://support.apple.com/en-us/111869), among other models. This is evidence that Apple silicon and Touch Bar can coexist; it is not a compatibility guarantee for every Apple silicon Mac.
 
 The initial Touch Bar model allowlist uses these `hw.model` identifiers: `MacBookPro13,2`, `MacBookPro13,3`, `MacBookPro14,2`, `MacBookPro14,3`, `MacBookPro15,2`, `MacBookPro15,3`, `MacBookPro15,4`, `MacBookPro16,1`, `MacBookPro16,2`, `MacBookPro16,3`, `MacBookPro16,4`, `MacBookPro17,1`, and `Mac14,7`. The last two correspond to the M1 and M2 13-inch MacBook Pro families; Apple’s specifications confirm those machines have a Touch Bar. The app checks model identity and architecture metadata; CPU architecture alone does not decide Touch Bar support. The allowlist may not include every Mac with Touch Bar hardware.
 
@@ -16,7 +16,7 @@ The saved preference key `touchBarMode` takes precedence. For settings written b
 
 ## Menu-only behavior
 
-Menu-only mode keeps GoodBar available from the menu bar and supports the Apple silicon monitoring and AI integrations present in this release. It does not start the Pomodoro timer or show a Pomodoro item by default.
+Menu-only mode keeps GoodBar available from the menu bar and supports the Apple silicon monitoring and AI integrations present in this release. Starting with 0.3.6 build 10, the Pomodoro timer and its controls work in either mode. The Pomodoro checkbox in the menu-bar column controls a separate countdown button. macOS places it independently of the summary row order. Hiding the countdown leaves the controls in the main window and the right-click menu available.
 
 CPU temperature display on Apple silicon is based on available system thermal-zone readings; it is not a per-physical-core temperature measurement. A sensor can be unavailable on a given model and display `--`. Apple silicon temperature readings have not been validated across M2/M3 hardware.
 

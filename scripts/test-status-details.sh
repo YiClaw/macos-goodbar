@@ -18,6 +18,12 @@ if [[ "${STATUS_DETAILS_CAPTURE_PREVIEWS:-0}" == "1" ]]; then
 fi
 TASK_SWIFTC=(swiftc -parse-as-library -module-cache-path "$TASK_MODULE_CACHE" -target "$TARGET_TRIPLE")
 "${TASK_SWIFTC[@]}" \
+    Sources/TouchBarLearning/AIToolsModels.swift \
+    Sources/TouchBarLearning/AIToolsMenu.swift \
+    Sources/TouchBarLearning/MagpieCodexQuotaClient.swift \
+    Sources/TouchBarLearning/CodexModelSwitchModels.swift \
+    Sources/TouchBarLearning/CodexModelSwitchDetector.swift \
+    Sources/TouchBarLearning/CodexActiveModelProbe.swift \
     Sources/TouchBarLearning/StatusDetailsPopover.swift \
     Tests/StatusDetailsCheck.swift \
     -o "$TASK_BUILD_DIR/StatusDetailsCheck"

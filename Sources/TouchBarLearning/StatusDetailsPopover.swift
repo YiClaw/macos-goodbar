@@ -25,6 +25,16 @@ struct StatusDetailsQuotaWindow: Equatable {
     let title: String
     let remainingPercent: Int?
     let resetText: String
+    var sourceLabel: String? = nil
+    var isStale: Bool? = nil
+    var sourceUpdatedText: String? = nil
+    var awaitingReset = false
+}
+
+struct StatusDetailsQuotaDetail: Equatable {
+    let title: String
+    let value: String
+    var status: String? = nil
 }
 
 struct StatusDetailsMetric: Equatable {
@@ -38,6 +48,20 @@ struct StatusDetailsSpeedRow: Equatable {
     let name: String
     let value: String
     let detail: String
+}
+
+// Temporary contract until QuotaForecastModel.swift is available for this target.
+struct QuotaForecastSummary {
+    let fiveHourRatePerHour: Double
+    let sevenDayRatePerHour: Double
+    let projectedRemainingAtReset: Double
+    let recommendedRatePerHour: Double
+    let hasEnoughData: Bool
+}
+
+struct StatusDetailsQuotaForecastRow: Equatable {
+    let title: String
+    let value: String
 }
 
 /// 按需测速的状态：未测、测速中，或带时间戳的上一次结果。
@@ -64,9 +88,238 @@ struct StatusDetailsSnapshot: Equatable {
     let metrics: [StatusDetailsMetric]
     let fanNote: String
     var speed: StatusDetailsSpeed = .unmeasured
+    var quotaForecast: QuotaForecastSummary? = nil
+    var quotaDetails: [StatusDetailsQuotaDetail] = []
+    var quotaHeading = "账户额度"
+    var localQuotaDetails: [StatusDetailsQuotaDetail] = []
+    var quotaReadStatusText: String? = nil
+    var magpieAccounts: [MagpieCodexAccount] = []
+    var magpieSelectedAccountKey: String? = nil
+    var magpieIssue: String? = nil
+    var magpieReadStatusText = "等待读取 Magpie 缓存"
+
+    static func == (lhs: StatusDetailsSnapshot, rhs: StatusDetailsSnapshot) -> Bool {
+        lhs.modeLabel == rhs.modeLabel
+            && lhs.quotaWindows == rhs.quotaWindows
+            && lhs.quotaIsStale == rhs.quotaIsStale
+            && lhs.quotaAwaitingReset == rhs.quotaAwaitingReset
+            && lhs.quotaUpdatedText == rhs.quotaUpdatedText
+            && lhs.tokenShortText == rhs.tokenShortText
+            && lhs.tokenExactText == rhs.tokenExactText
+            && lhs.tokenUpdatedText == rhs.tokenUpdatedText
+            && lhs.tokenIsStale == rhs.tokenIsStale
+            && lhs.metrics == rhs.metrics
+            && lhs.fanNote == rhs.fanNote
+            && lhs.speed.isMeasuring == rhs.speed.isMeasuring
+            && lhs.speed.rows == rhs.speed.rows
+            && lhs.speed.measuredAtText == rhs.speed.measuredAtText
+            && lhs.quotaDetails == rhs.quotaDetails
+            && lhs.quotaHeading == rhs.quotaHeading
+            && lhs.localQuotaDetails == rhs.localQuotaDetails
+            && lhs.quotaReadStatusText == rhs.quotaReadStatusText
+            && lhs.magpieAccounts == rhs.magpieAccounts
+            && lhs.magpieSelectedAccountKey == rhs.magpieSelectedAccountKey
+            && lhs.magpieIssue == rhs.magpieIssue
+            && lhs.magpieReadStatusText == rhs.magpieReadStatusText
+            && forecastEqual(lhs.quotaForecast, rhs.quotaForecast)
+    }
+
+    private static func forecastEqual(_ lhs: QuotaForecastSummary?, _ rhs: QuotaForecastSummary?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.fiveHourRatePerHour == rhs.fiveHourRatePerHour
+                && lhs.sevenDayRatePerHour == rhs.sevenDayRatePerHour
+                && lhs.projectedRemainingAtReset == rhs.projectedRemainingAtReset
+                && lhs.recommendedRatePerHour == rhs.recommendedRatePerHour
+                && lhs.hasEnoughData == rhs.hasEnoughData
+        default:
+            return false
+        }
+    }
 }
 
 enum StatusDetailsPresentation {
+    static func codexWindowTitle(durationMinutes: Int?) -> String? {
+        switch durationMinutes {
+        case 300: return "5 小时"
+        case 10_080: return "7 天"
+        default: return nil
+        }
+    }
+
+    static func codexQuotaWindows(serverReading: AIToolQuotaReading?,
+                                  serverScopeConfirmed: Bool,
+                                  serverIssue: AIToolReadError? = nil,
+                                  localReading: AIToolQuotaReading? = nil,
+                                  localIsStale: Bool = false,
+                                  now: Date) -> [StatusDetailsQuotaWindow] {
+        let server = serverScopeConfirmed ? serverReading : nil
+        let local: AIToolQuotaReading? = {
+            guard let serverID = server?.accountID, !serverID.isEmpty,
+                  let localReading, localReading.isLocalRecord, localReading.accountID == serverID else { return nil }
+            return localReading
+        }()
+        let serverHasAnyReading = server?.windows.isEmpty == false
+
+        return [(300, "5 小时"), (10_080, "7 天")].map { duration, title in
+            let serverWindow = server?.windows.first { $0.windowDurationMinutes == duration }
+            let localWindow = local?.windows.first { $0.windowDurationMinutes == duration }
+            let serverAt = serverWindow?.observedAt ?? server?.collectedAt
+            let localAt = localWindow?.observedAt ?? local?.collectedAt
+            let serverExpired = serverWindow?.isExpired(at: now) == true
+            let localExpired = localWindow?.isExpired(at: now) == true
+            let serverFresh = serverIssue == nil && serverWindow != nil && !serverExpired
+                && Self.isFresh(serverAt, within: 5 * 60, now: now)
+            let localFresh = localWindow != nil && !localExpired && !localIsStale
+                && Self.isFresh(localAt, within: 12 * 60 * 60, now: now)
+
+            if let serverWindow, !serverExpired,
+               localWindow == nil || serverFresh || !localFresh
+                || (serverAt != nil && (localAt == nil || serverAt! >= localAt!)) {
+                return .init(
+                    title: title,
+                    remainingPercent: Int(min(100, max(0, serverWindow.remainingPercent)).rounded()),
+                    resetText: Self.codexResetText(serverWindow.resetsAt, now: now),
+                    sourceLabel: "服务端",
+                    isStale: !serverFresh,
+                    sourceUpdatedText: Self.updatedText(serverAt, now: now)
+                )
+            }
+            if let localWindow, !localExpired {
+                return .init(
+                    title: title,
+                    remainingPercent: Int(min(100, max(0, localWindow.remainingPercent)).rounded()),
+                    resetText: Self.codexResetText(localWindow.resetsAt, now: now),
+                    sourceLabel: "本机记录",
+                    isStale: !localFresh,
+                    sourceUpdatedText: Self.updatedText(localAt, now: now)
+                )
+            }
+            if serverExpired || localExpired {
+                let useLocalExpired = localExpired && !serverExpired
+                let updatedAt = useLocalExpired ? localAt : serverAt
+                return .init(
+                    title: title,
+                    remainingPercent: nil,
+                    resetText: "重置时间已到，额度待更新",
+                    sourceLabel: useLocalExpired ? "本机记录" : "服务端",
+                    isStale: true,
+                    sourceUpdatedText: Self.updatedText(updatedAt, now: now),
+                    awaitingReset: true
+                )
+            }
+            if serverHasAnyReading {
+                return .init(
+                    title: title,
+                    remainingPercent: nil,
+                    resetText: "服务未提供此窗口",
+                    sourceLabel: "服务端",
+                    isStale: false,
+                    sourceUpdatedText: Self.updatedText(server?.collectedAt, now: now)
+                )
+            }
+            return .init(title: title, remainingPercent: nil, resetText: "重置时间未知")
+        }
+    }
+
+    static func localCodexQuotaWindows(reading: AIToolQuotaReading?,
+                                       isStale: Bool,
+                                       awaitingReset: Bool,
+                                       now: Date) -> [StatusDetailsQuotaWindow] {
+        let local = reading?.isLocalRecord == true ? reading : nil
+        let hasWindowRecords = local?.windows.isEmpty == false
+        return [(300, "5 小时"), (10_080, "7 天")].map { duration, title in
+            let window = local?.windows.first { $0.windowDurationMinutes == duration }
+            let updatedAt = window?.observedAt ?? local?.collectedAt
+            if let window, window.isExpired(at: now) {
+                return .init(title: title, remainingPercent: nil,
+                             resetText: "重置时间已到，额度待更新", sourceLabel: "本机记录",
+                             isStale: true, sourceUpdatedText: Self.updatedText(updatedAt, now: now),
+                             awaitingReset: true)
+            }
+            if let window {
+                let fresh = !isStale && Self.isFresh(updatedAt, within: 12 * 60 * 60, now: now)
+                return .init(title: title,
+                             remainingPercent: Int(min(100, max(0, window.remainingPercent)).rounded()),
+                             resetText: Self.codexResetText(window.resetsAt, now: now),
+                             sourceLabel: "本机记录", isStale: !fresh,
+                             sourceUpdatedText: Self.updatedText(updatedAt, now: now))
+            }
+            if awaitingReset {
+                return .init(title: title, remainingPercent: nil,
+                             resetText: "重置时间已到，额度待更新", sourceLabel: "本机记录",
+                             isStale: true, sourceUpdatedText: Self.updatedText(updatedAt, now: now),
+                             awaitingReset: true)
+            }
+            if hasWindowRecords {
+                return .init(title: title, remainingPercent: nil,
+                             resetText: "本机记录未包含此窗口", sourceLabel: "本机记录",
+                             isStale: isStale, sourceUpdatedText: Self.updatedText(updatedAt, now: now))
+            }
+            return .init(title: title, remainingPercent: nil, resetText: "重置时间未知")
+        }
+    }
+
+    static func localCodexQuotaDetails(_ windows: [StatusDetailsQuotaWindow]) -> [StatusDetailsQuotaDetail] {
+        windows.map { window in
+            let value: String
+            if let percent = window.remainingPercent {
+                value = "剩余 \(percent)% · \(StatusDetailsPresentation.quotaResetDisplayText(window.resetText))"
+            } else {
+                value = window.awaitingReset ? "额度待更新 · \(window.resetText)" : "暂无数据 · \(window.resetText)"
+            }
+            let freshness = window.sourceUpdatedText ?? "更新时间未知"
+            let stale = window.isStale == true ? " · 历史记录" : ""
+            return .init(title: "\(window.title) · 本机记录", value: value,
+                         status: freshness + stale + " · 未与当前 CLI 账号关联")
+        }
+    }
+
+    static func codexReadStatusText(isRefreshing: Bool, issue: AIToolReadError?) -> String? {
+        if isRefreshing { return "正在读取 Codex 额度…" }
+        return issue?.message
+    }
+
+    static func replacingQuotaWindow(_ replacement: StatusDetailsQuotaWindow,
+                                     in windows: [StatusDetailsQuotaWindow]) -> [StatusDetailsQuotaWindow] {
+        var result = windows
+        if let index = result.firstIndex(where: { $0.title == replacement.title }) {
+            result[index] = replacement
+        } else {
+            result.append(replacement)
+        }
+        return result
+    }
+
+    static func codexResetText(_ resetAt: Date?, now: Date) -> String {
+        guard let resetAt else { return "重置时间未知" }
+        guard resetAt > now else { return "重置时间已到，额度待更新" }
+        let totalMinutes = max(0, Int(ceil(resetAt.timeIntervalSince(now) / 60)))
+        let days = totalMinutes / 1_440
+        let hours = (totalMinutes % 1_440) / 60
+        let minutes = totalMinutes % 60
+        let countdown = days > 0 ? "\(days)天\(hours)时"
+            : hours > 0 ? "\(hours)时\(minutes)分" : "\(minutes)分"
+        return "重置于 \(countdown)"
+    }
+
+    private static func isFresh(_ date: Date?, within interval: TimeInterval, now: Date) -> Bool {
+        guard let date else { return false }
+        let age = now.timeIntervalSince(date)
+        return age >= -60 && age < interval
+    }
+
+    private static func updatedText(_ date: Date?, now: Date) -> String {
+        guard let date else { return "更新时间未知" }
+        let minutes = max(0, Int(now.timeIntervalSince(date) / 60))
+        if minutes == 0 { return "更新于刚刚" }
+        if minutes < 60 { return "更新于\(minutes)分钟前" }
+        if minutes < 24 * 60 { return "更新于\(minutes / 60)小时前" }
+        return "更新于\(minutes / (24 * 60))天前"
+    }
+
     static func quotaPercent(_ value: Int?) -> Int? {
         value.map { min(100, max(0, $0)) }
     }
@@ -89,7 +342,7 @@ enum StatusDetailsPresentation {
     static func quotaResetDisplayText(_ text: String) -> String {
         var countdown = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !countdown.isEmpty else { return "重置时间未知" }
-        guard !countdown.contains("未知"), !countdown.contains("待更新") else { return countdown }
+        guard !countdown.contains("未知"), !countdown.contains("待更新"), !countdown.contains("未提供") else { return countdown }
         if countdown.hasPrefix("重置于") {
             countdown = String(countdown.dropFirst("重置于".count)).trimmingCharacters(in: .whitespaces)
         }
@@ -118,6 +371,51 @@ enum StatusDetailsPresentation {
         return "测于 \(formatter.string(from: date))"
     }
 
+    static func quotaForecastRows(_ summary: QuotaForecastSummary?) -> [StatusDetailsQuotaForecastRow] {
+        let unavailable = "暂无足够数据"
+        guard let summary, summary.hasEnoughData else {
+            return [
+                StatusDetailsQuotaForecastRow(title: "5h 窗口消耗速度", value: unavailable),
+                StatusDetailsQuotaForecastRow(title: "7d 窗口消耗速度", value: unavailable),
+                StatusDetailsQuotaForecastRow(title: "预计 5h 重置时剩余百分比", value: unavailable),
+                StatusDetailsQuotaForecastRow(title: "建议", value: unavailable),
+            ]
+        }
+
+        let fiveHourRate = quotaForecastRateText(summary.fiveHourRatePerHour)
+        let sevenDayRate = quotaForecastRateText(summary.sevenDayRatePerHour)
+        let remaining = quotaForecastPercentText(summary.projectedRemainingAtReset)
+        let recommendedRate = quotaForecastRateText(summary.recommendedRatePerHour)
+        return [
+            StatusDetailsQuotaForecastRow(title: "5h 窗口消耗速度", value: fiveHourRate),
+            StatusDetailsQuotaForecastRow(title: "7d 窗口消耗速度", value: sevenDayRate),
+            StatusDetailsQuotaForecastRow(title: "预计 5h 重置时剩余百分比", value: remaining),
+            StatusDetailsQuotaForecastRow(
+                title: "建议",
+                value: recommendedRate == unavailable
+                    ? unavailable
+                    : "按 \(recommendedRate) 消耗，可在重置前用完 90% 额度"
+            ),
+        ]
+    }
+
+    private static func quotaForecastRateText(_ value: Double) -> String {
+        quotaForecastNumberText(value, suffix: "%/小时")
+    }
+
+    private static func quotaForecastPercentText(_ value: Double) -> String {
+        quotaForecastNumberText(value, suffix: "%")
+    }
+
+    private static func quotaForecastNumberText(_ value: Double, suffix: String) -> String {
+        guard value.isFinite else { return "暂无足够数据" }
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.minimumFractionDigits = 1
+        formatter.maximumFractionDigits = 1
+        return "\(formatter.string(from: NSNumber(value: value)) ?? "0.0")\(suffix)"
+    }
+
     static func shortTokenText(_ value: Int64?) -> String {
         guard let value else { return "--" }
         let tokens = max(0, value)
@@ -138,7 +436,8 @@ enum StatusDetailsPresentation {
 
 @MainActor
 final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
-    private let popover = NSPopover()
+    private let popover: NSPopover
+    var onVisibilityChange: ((Bool) -> Void)?
     private let contentController: StatusDetailsViewController
     private var escapeMonitor: Any?
     private var outsideClickMonitor: Any?
@@ -148,16 +447,24 @@ final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
     var onDisplaySettings: (() -> Void)?
     var onRefresh: (() -> Void)?
     var onMeasureSpeed: (() -> Void)?
+    var onSelectMagpieAccount: ((String) -> Void)?
+    var onRefreshMagpieAll: (() -> Void)?
+    var onRefreshMagpieAccount: ((String) -> Void)?
+    var onExpandOtherToolQuotas: (() -> Void)?
+    var onRefreshOtherToolQuotas: (() -> Void)?
+    var onFreshnessTick: (() -> Void)?
     private var maximumContentHeight: CGFloat = 640
+    private var freshnessTimer: Timer?
 
-    init(snapshot: StatusDetailsSnapshot) {
+    init(snapshot: StatusDetailsSnapshot, popover: NSPopover? = nil) {
+        self.popover = popover ?? NSPopover()
         contentController = StatusDetailsViewController(snapshot: snapshot)
         super.init()
-        popover.contentViewController = contentController
-        popover.contentSize = NSSize(width: StatusDetailsLayout.panelWidth, height: 560)
-        popover.behavior = .transient
-        popover.animates = true
-        popover.delegate = self
+        self.popover.contentViewController = contentController
+        self.popover.contentSize = NSSize(width: StatusDetailsLayout.panelWidth, height: 560)
+        self.popover.behavior = .transient
+        self.popover.animates = true
+        self.popover.delegate = self
         contentController.onMore = { [weak self] in
             self?.close()
             self?.onMore?()
@@ -172,6 +479,11 @@ final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
         }
         contentController.onRefresh = { [weak self] in self?.onRefresh?() }
         contentController.onMeasureSpeed = { [weak self] in self?.onMeasureSpeed?() }
+        contentController.onSelectMagpieAccount = { [weak self] key in self?.onSelectMagpieAccount?(key) }
+        contentController.onRefreshMagpieAll = { [weak self] in self?.onRefreshMagpieAll?() }
+        contentController.onRefreshMagpieAccount = { [weak self] key in self?.onRefreshMagpieAccount?(key) }
+        contentController.onExpandOtherToolQuotas = { [weak self] in self?.onExpandOtherToolQuotas?() }
+        contentController.onRefreshOtherToolQuotas = { [weak self] in self?.onRefreshOtherToolQuotas?() }
     }
 
     var isShown: Bool { popover.isShown }
@@ -232,6 +544,7 @@ final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
         )
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         contentController.scrollToTop()
+        startFreshnessTimer()
         installEscapeMonitor()
         installDismissalObservers()
     }
@@ -242,7 +555,13 @@ final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
         popover.performClose(nil)
     }
 
+    func popoverDidShow(_ notification: Notification) {
+        onVisibilityChange?(true)
+    }
+
     func popoverDidClose(_ notification: Notification) {
+        onVisibilityChange?(false)
+        stopFreshnessTimer()
         removeEscapeMonitor()
         removeDismissalObservers()
     }
@@ -292,6 +611,22 @@ final class StatusDetailsPopoverController: NSObject, NSPopoverDelegate {
         dismissalObservers.removeAll()
     }
 
+    private func startFreshnessTimer() {
+        stopFreshnessTimer()
+        freshnessTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.contentController.refreshPresentationClock()
+                self.onFreshnessTick?()
+            }
+        }
+    }
+
+    private func stopFreshnessTimer() {
+        freshnessTimer?.invalidate()
+        freshnessTimer = nil
+    }
+
     private func closeFromDismissalSignal() {
         guard popover.isShown else {
             removeDismissalObservers()
@@ -306,16 +641,32 @@ final class StatusDetailsViewController: NSViewController {
     private let brandLabel = NSTextField(labelWithString: "GoodBar")
     private let modeLabel = NSTextField(labelWithString: "")
     private let quotaCards = [StatusDetailsQuotaCard(title: "5 小时"), StatusDetailsQuotaCard(title: "7 天")]
+    private var legacyQuotaRow: NSStackView?
+    private let magpieAccountsStack = NSStackView()
+    private let magpieSelectionButton = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let magpieReadStatus = NSTextField(labelWithString: "等待读取 Magpie 缓存")
+    private let magpieRefreshAllButton = NSButton(title: "刷新全部 Codex", target: nil, action: nil)
+    private var magpieAccountRows: [String: (title: NSTextField, cards: [StatusDetailsQuotaCard], group: NSStackView)] = [:]
+    private var magpieAccountRefreshButtons: [String: NSButton] = [:]
     private let quotaFreshness = NSTextField(labelWithString: "")
-    private let quotaFiveHourUnavailable = NSTextField(labelWithString: "")
+    private let quotaDetailsStack = NSStackView()
+    private let quotaDetailsToggle = NSButton(checkboxWithTitle: "其他工具额度", target: nil, action: nil)
+    private let quotaDetailsRefreshButton = NSButton(title: "刷新其他工具", target: nil, action: nil)
+    private var otherQuotaDetailsExpanded = false
+    private let localQuotaDetailsStack = NSStackView()
+    private var quotaDetailsGroup: NSStackView?
+    private var localQuotaDetailsGroup: NSStackView?
+    private var quotaHeadingLabel: NSTextField?
     private let tokenValue = NSButton(title: "--", target: nil, action: nil)
     private let tokenFreshness = NSTextField(wrappingLabelWithString: "")
     private let tokenCopyFeedback = NSTextField(labelWithString: "")
     private let speedCard = StatusDetailsSpeedCard()
+    private let quotaForecastCard = StatusDetailsQuotaForecastCard()
     private let fanNoteLabel = NSTextField(wrappingLabelWithString: "")
     private let contentStack = StatusDetailsDocumentStackView()
     private let metricsStack = NSStackView()
     private var metricsHeading: NSTextField?
+    private var quotaForecastHeading: NSTextField?
     private var metricsCard: StatusDetailsCardView?
     private let scrollView = NSScrollView()
     private let footerStack = NSStackView()
@@ -334,6 +685,11 @@ final class StatusDetailsViewController: NSViewController {
     var onRefresh: (() -> Void)?
     var onMeasureSpeed: (() -> Void)?
     var onCopyToken: ((String) -> Void)?
+    var onSelectMagpieAccount: ((String) -> Void)?
+    var onRefreshMagpieAll: (() -> Void)?
+    var onRefreshMagpieAccount: ((String) -> Void)?
+    var onExpandOtherToolQuotas: (() -> Void)?
+    var onRefreshOtherToolQuotas: (() -> Void)?
 
     init(snapshot: StatusDetailsSnapshot, opaquePreviewBackground: Bool = false) {
         self.snapshot = snapshot
@@ -437,24 +793,90 @@ final class StatusDetailsViewController: NSViewController {
         quotaFreshness.lineBreakMode = .byTruncatingTail
         quotaFreshness.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         quotaFreshness.identifier = NSUserInterfaceItemIdentifier("details.quotaFreshness")
-        let quotaHeading = NSStackView(views: [sectionHeading("账户额度"), flexibleSpacer(), quotaFreshness])
+        let quotaHeadingLabel = sectionHeading(snapshot.quotaHeading)
+        quotaHeadingLabel.identifier = NSUserInterfaceItemIdentifier("details.quotaHeading")
+        self.quotaHeadingLabel = quotaHeadingLabel
+        let quotaHeading = NSStackView(views: [quotaHeadingLabel, flexibleSpacer(), quotaFreshness])
         quotaHeading.orientation = .horizontal
         quotaHeading.alignment = .lastBaseline
         quotaHeading.spacing = 8
         addBodyRow(quotaHeading)
-        quotaFiveHourUnavailable.font = .systemFont(ofSize: 12)
-        quotaFiveHourUnavailable.textColor = .labelColor
-        quotaFiveHourUnavailable.identifier = NSUserInterfaceItemIdentifier("quota.missing.5 小时")
-        addBodyRow(quotaFiveHourUnavailable)
         let quotaRow = NSStackView(views: quotaCards)
         quotaRow.orientation = .horizontal
         quotaRow.distribution = .fillEqually
         quotaRow.alignment = .top
         quotaRow.spacing = StatusDetailsLayout.cardSpacing
+        legacyQuotaRow = quotaRow
         quotaCards[0].heightAnchor.constraint(equalTo: quotaCards[1].heightAnchor).isActive = true
         addBodyRow(quotaRow, spacingAfter: StatusDetailsLayout.sectionSpacing)
 
-        addBodyRow(sectionHeading("今日 Token"))
+        magpieAccountsStack.orientation = .vertical
+        magpieAccountsStack.alignment = .leading
+        magpieAccountsStack.spacing = StatusDetailsLayout.cardSpacing
+        magpieAccountsStack.identifier = NSUserInterfaceItemIdentifier("magpie.accounts")
+        magpieSelectionButton.identifier = NSUserInterfaceItemIdentifier("magpie.statusBarAccountSelection")
+        magpieSelectionButton.target = self
+        magpieSelectionButton.action = #selector(selectMagpieAccount(_:))
+        magpieSelectionButton.setAccessibilityLabel("菜单栏显示账号")
+        magpieReadStatus.font = .systemFont(ofSize: 10)
+        magpieReadStatus.textColor = .labelColor
+        magpieReadStatus.identifier = NSUserInterfaceItemIdentifier("magpie.readStatus")
+        let selectionLabel = NSTextField(labelWithString: "菜单栏显示")
+        selectionLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        let selectionRow = NSStackView(views: [selectionLabel, magpieSelectionButton])
+        selectionRow.orientation = .horizontal
+        selectionRow.alignment = .centerY
+        selectionRow.spacing = 8
+        selectionRow.identifier = NSUserInterfaceItemIdentifier("magpie.statusBarAccountRow")
+        magpieAccountsStack.addArrangedSubview(selectionRow)
+        magpieAccountsStack.addArrangedSubview(magpieReadStatus)
+        magpieRefreshAllButton.target = self
+        magpieRefreshAllButton.action = #selector(refreshAllMagpieAccounts)
+        magpieRefreshAllButton.identifier = NSUserInterfaceItemIdentifier("magpie.refreshAll")
+        magpieAccountsStack.addArrangedSubview(magpieRefreshAllButton)
+        addBodyRow(magpieAccountsStack, spacingAfter: StatusDetailsLayout.sectionSpacing)
+
+        quotaDetailsToggle.target = self
+        quotaDetailsToggle.action = #selector(toggleOtherToolQuotas(_:))
+        quotaDetailsToggle.state = .off
+        quotaDetailsToggle.identifier = NSUserInterfaceItemIdentifier("quota.details.toggle")
+        quotaDetailsRefreshButton.target = self
+        quotaDetailsRefreshButton.action = #selector(refreshOtherToolQuotas)
+        quotaDetailsRefreshButton.identifier = NSUserInterfaceItemIdentifier("quota.details.refresh")
+        quotaDetailsRefreshButton.isHidden = true
+        quotaDetailsStack.orientation = .vertical
+        quotaDetailsStack.alignment = .leading
+        quotaDetailsStack.spacing = 5
+        quotaDetailsStack.identifier = NSUserInterfaceItemIdentifier("quota.details.rows")
+        quotaDetailsStack.isHidden = true
+        let detailsHeader = NSStackView(views: [quotaDetailsToggle, flexibleSpacer(), quotaDetailsRefreshButton])
+        detailsHeader.orientation = .horizontal
+        detailsHeader.alignment = .centerY
+        detailsHeader.spacing = 8
+        let detailsGroup = NSStackView(views: [detailsHeader, quotaDetailsStack])
+        detailsGroup.orientation = .vertical
+        detailsGroup.alignment = .leading
+        detailsGroup.spacing = 5
+        detailsGroup.identifier = NSUserInterfaceItemIdentifier("quota.details.group")
+        quotaDetailsGroup = detailsGroup
+        addBodyRow(detailsGroup)
+
+        let localQuotaHeading = sectionHeading("Codex 本机记录 · 未与当前 CLI 账号关联")
+        localQuotaHeading.identifier = NSUserInterfaceItemIdentifier("details.localQuotaHeading")
+        localQuotaDetailsStack.orientation = .vertical
+        localQuotaDetailsStack.alignment = .leading
+        localQuotaDetailsStack.spacing = 5
+        localQuotaDetailsStack.identifier = NSUserInterfaceItemIdentifier("quota.local.rows")
+        let localQuotaGroup = NSStackView(views: [localQuotaHeading, localQuotaDetailsStack])
+        localQuotaGroup.orientation = .vertical
+        localQuotaGroup.alignment = .leading
+        localQuotaGroup.spacing = 5
+        localQuotaGroup.identifier = NSUserInterfaceItemIdentifier("quota.local.group")
+        localQuotaDetailsGroup = localQuotaGroup
+        addBodyRow(localQuotaGroup)
+
+        let tokenHeading = sectionHeading("今日 Token")
+        addBodyRow(tokenHeading)
         let tokenDetails = NSStackView(views: [tokenFreshness, tokenCopyFeedback])
         tokenDetails.orientation = .vertical
         tokenDetails.alignment = .leading
@@ -499,6 +921,11 @@ final class StatusDetailsViewController: NSViewController {
 
         speedCard.onMeasure = { [weak self] in self?.onMeasureSpeed?() }
         addBodyRow(speedCard, spacingAfter: StatusDetailsLayout.sectionSpacing)
+
+        let forecastHeading = sectionHeading("本机历史趋势")
+        quotaForecastHeading = forecastHeading
+        addBodyRow(forecastHeading)
+        addBodyRow(quotaForecastCard, spacingAfter: StatusDetailsLayout.sectionSpacing)
 
         let systemHeading = sectionHeading("系统概览")
         metricsHeading = systemHeading
@@ -562,7 +989,14 @@ final class StatusDetailsViewController: NSViewController {
         guard renderedSnapshot != snapshot else { return }
         renderedSnapshot = snapshot
         modeLabel.stringValue = snapshot.modeLabel
-        if snapshot.quotaAwaitingReset {
+        quotaHeadingLabel?.stringValue = snapshot.quotaHeading
+        let hasMagpieAccounts = !snapshot.magpieAccounts.isEmpty
+        quotaHeadingLabel?.isHidden = hasMagpieAccounts
+        quotaFreshness.isHidden = hasMagpieAccounts
+        legacyQuotaRow?.isHidden = hasMagpieAccounts
+        if let readStatus = snapshot.quotaReadStatusText {
+            quotaFreshness.stringValue = readStatus
+        } else if snapshot.quotaAwaitingReset {
             quotaFreshness.stringValue = "额度待更新，窗口已结束，等待新数据"
         } else if snapshot.quotaIsStale {
             quotaFreshness.stringValue = "历史额度数据，\(snapshot.quotaUpdatedText)"
@@ -571,9 +1005,11 @@ final class StatusDetailsViewController: NSViewController {
                 ? "尚未获取额度数据"
                 : snapshot.quotaUpdatedText
         } else {
-            quotaFreshness.stringValue = snapshot.quotaUpdatedText
+            quotaFreshness.stringValue = snapshot.magpieIssue ?? snapshot.magpieReadStatusText
         }
         quotaFreshness.toolTip = quotaFreshness.stringValue
+        updateMagpieAccounts(snapshot.magpieAccounts, selectedKey: snapshot.magpieSelectedAccountKey,
+                             statusText: snapshot.magpieReadStatusText)
         for (index, card) in quotaCards.enumerated() {
             let title = index < 2 ? ["5 小时", "7 天"][index] : "额度"
             let window = snapshot.quotaWindows.first(where: { $0.title == title })
@@ -581,17 +1017,16 @@ final class StatusDetailsViewController: NSViewController {
                 title: title,
                 percent: window?.remainingPercent,
                 resetText: window?.resetText ?? "重置时间未知",
-                stale: snapshot.quotaIsStale && window?.remainingPercent != nil,
-                awaitingReset: snapshot.quotaAwaitingReset && window?.remainingPercent == nil
+                stale: (window?.isStale ?? snapshot.quotaIsStale) && window?.remainingPercent != nil,
+                sourceLabel: window?.sourceLabel,
+                sourceUpdatedText: window?.sourceUpdatedText,
+                awaitingReset: window?.awaitingReset ?? snapshot.quotaAwaitingReset
             )
         }
-        let fiveHour = snapshot.quotaWindows.first(where: { $0.title == "5 小时" })
-        let hasFiveHourValue = fiveHour?.remainingPercent != nil
-        quotaCards[0].isHidden = !hasFiveHourValue
-        quotaFiveHourUnavailable.stringValue = snapshot.quotaAwaitingReset
-            ? "5 小时额度待更新"
-            : "5 小时额度暂无数据"
-        quotaFiveHourUnavailable.isHidden = hasFiveHourValue
+        updateQuotaDetails(snapshot.localQuotaDetails, in: localQuotaDetailsStack, identifierPrefix: "quota.local")
+        localQuotaDetailsGroup?.isHidden = snapshot.localQuotaDetails.isEmpty
+        updateQuotaDetails(snapshot.quotaDetails, in: quotaDetailsStack, identifierPrefix: "quota.details")
+        quotaDetailsGroup?.isHidden = false
         tokenValue.title = snapshot.tokenShortText
         let copyText = StatusDetailsPresentation.tokenCopyText(from: snapshot.tokenExactText)
         tokenValue.isEnabled = copyText != nil
@@ -609,6 +1044,7 @@ final class StatusDetailsViewController: NSViewController {
         tokenCopyFeedback.isHidden = true
         tokenValue.contentTintColor = .labelColor
         speedCard.update(snapshot.speed)
+        quotaForecastCard.update(snapshot.quotaForecast)
         for view in metricsStack.arrangedSubviews { metricsStack.removeArrangedSubview(view); view.removeFromSuperview() }
         if !snapshot.metrics.isEmpty {
             let metrics = Array(snapshot.metrics.prefix(4))
@@ -656,9 +1092,158 @@ final class StatusDetailsViewController: NSViewController {
         }
         metricsHeading?.isHidden = snapshot.metrics.isEmpty
         metricsCard?.isHidden = snapshot.metrics.isEmpty
+        quotaForecastHeading?.isHidden = snapshot.quotaForecast == nil
+        quotaForecastCard.isHidden = snapshot.quotaForecast == nil
         fanNoteLabel.stringValue = snapshot.fanNote
         fanNoteLabel.toolTip = snapshot.fanNote
         updateDocumentFrame()
+    }
+
+    private func updateMagpieAccounts(_ accounts: [MagpieCodexAccount], selectedKey: String?, statusText: String) {
+        magpieReadStatus.stringValue = statusText
+        magpieSelectionButton.removeAllItems()
+        for account in accounts {
+            magpieSelectionButton.addItem(withTitle: account.displayName)
+            magpieSelectionButton.lastItem?.representedObject = account.stableKey
+        }
+        if let selectedKey, let index = accounts.firstIndex(where: { $0.stableKey == selectedKey }) {
+            magpieSelectionButton.selectItem(at: index)
+        } else if !accounts.isEmpty {
+            magpieSelectionButton.selectItem(at: 0)
+        }
+        magpieSelectionButton.isHidden = accounts.isEmpty
+        magpieSelectionButton.superview?.isHidden = accounts.isEmpty
+        let keys = Set(accounts.map(\.stableKey))
+        for key in magpieAccountRows.keys where !keys.contains(key) {
+            guard let row = magpieAccountRows.removeValue(forKey: key) else { continue }
+            magpieAccountRefreshButtons.removeValue(forKey: key)
+            magpieAccountsStack.removeArrangedSubview(row.group)
+            row.group.removeFromSuperview()
+        }
+        for account in accounts {
+            let entry: (title: NSTextField, cards: [StatusDetailsQuotaCard], group: NSStackView)
+            if let old = magpieAccountRows[account.stableKey] {
+                entry = old
+            } else {
+                let heading = NSTextField(labelWithString: account.displayName)
+                heading.font = .systemFont(ofSize: 12, weight: .semibold)
+                heading.identifier = NSUserInterfaceItemIdentifier("magpie.account.\(account.stableKey).title")
+                let refresh = NSButton(title: "刷新", target: self, action: #selector(refreshMagpieAccount(_:)))
+                refresh.identifier = NSUserInterfaceItemIdentifier("magpie.refresh.\(account.stableKey)")
+                magpieAccountRefreshButtons[account.stableKey] = refresh
+                let headingRow = NSStackView(views: [heading, flexibleSpacer(), refresh])
+                headingRow.orientation = .horizontal
+                headingRow.alignment = .centerY
+                headingRow.spacing = 6
+                let cards = [StatusDetailsQuotaCard(title: "5 小时"), StatusDetailsQuotaCard(title: "7 天")]
+                let cardsRow = NSStackView(views: cards)
+                cardsRow.orientation = .horizontal
+                cardsRow.distribution = .fillEqually
+                cardsRow.alignment = .top
+                cardsRow.spacing = StatusDetailsLayout.cardSpacing
+                let group = NSStackView(views: [headingRow, cardsRow])
+                group.orientation = .vertical
+                group.alignment = .leading
+                group.spacing = 5
+                group.identifier = NSUserInterfaceItemIdentifier("magpie.account.\(account.stableKey)")
+                magpieAccountsStack.addArrangedSubview(group)
+                group.widthAnchor.constraint(equalTo: magpieAccountsStack.widthAnchor).isActive = true
+                entry = (heading, cards, group)
+                magpieAccountRows[account.stableKey] = entry
+            }
+            entry.title.stringValue = account.displayName + (account.issue.map { " · \($0)" } ?? "")
+            for (index, duration) in [300, 10_080].enumerated() {
+                let value = account.windows.first { $0.durationMinutes == duration }
+                let title = duration == 300 ? "5 小时" : "7 天"
+                entry.cards[index].update(
+                    title: title,
+                    percent: value.map { Int($0.remainingPercent.rounded()) },
+                    resetText: value?.resetsAt.map { "重置于" + StatusDetailsPresentation.codexResetText($0, now: Date()) } ?? "重置时间未知",
+                    stale: value?.isStale() ?? true,
+                    sourceLabel: "Magpie",
+                    sourceUpdatedText: value.map { "更新于" + $0.observedAt.formatted(.dateTime.month().day().hour().minute()) },
+                    awaitingReset: value?.resetsAt.map { $0 <= Date() } ?? false
+                )
+                entry.cards[index].identifier = NSUserInterfaceItemIdentifier(
+                    "magpie.account.\(account.stableKey).window.\(duration)"
+                )
+            }
+        }
+        magpieAccountsStack.isHidden = accounts.isEmpty
+    }
+
+    @objc private func selectMagpieAccount(_ sender: NSPopUpButton) {
+        guard let key = sender.selectedItem?.representedObject as? String else { return }
+        onSelectMagpieAccount?(key)
+    }
+
+    @objc private func refreshAllMagpieAccounts() { onRefreshMagpieAll?() }
+
+    @objc private func refreshMagpieAccount(_ sender: NSButton) {
+        guard let identifier = sender.identifier?.rawValue,
+              identifier.hasPrefix("magpie.refresh.") else { return }
+        onRefreshMagpieAccount?(String(identifier.dropFirst("magpie.refresh.".count)))
+    }
+
+    @objc private func toggleOtherToolQuotas(_ sender: NSButton) {
+        otherQuotaDetailsExpanded = sender.state == .on
+        quotaDetailsStack.isHidden = !otherQuotaDetailsExpanded
+        quotaDetailsRefreshButton.isHidden = !otherQuotaDetailsExpanded
+        if otherQuotaDetailsExpanded { onExpandOtherToolQuotas?() }
+    }
+
+    @objc private func refreshOtherToolQuotas() { onRefreshOtherToolQuotas?() }
+
+    func refreshPresentationClock() {
+        guard isViewLoaded else { return }
+        renderedSnapshot = nil
+        update(snapshot)
+    }
+
+    private func updateQuotaDetails(_ details: [StatusDetailsQuotaDetail],
+                                    in stack: NSStackView,
+                                    identifierPrefix: String) {
+        for view in stack.arrangedSubviews {
+            stack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        for (index, detail) in details.enumerated() {
+            let title = NSTextField(wrappingLabelWithString: detail.title)
+            title.font = .systemFont(ofSize: 11, weight: .medium)
+            title.textColor = .labelColor
+            title.maximumNumberOfLines = 1
+            title.lineBreakMode = .byTruncatingTail
+            title.identifier = NSUserInterfaceItemIdentifier("\(identifierPrefix).\(index).title")
+
+            let value = NSTextField(wrappingLabelWithString: detail.value)
+            value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+            value.textColor = .labelColor
+            value.maximumNumberOfLines = 2
+            value.lineBreakMode = .byWordWrapping
+            value.preferredMaxLayoutWidth = StatusDetailsLayout.cardInnerWidth
+            value.identifier = NSUserInterfaceItemIdentifier("\(identifierPrefix).\(index).value")
+
+            let row = NSStackView()
+            row.orientation = .vertical
+            row.alignment = .leading
+            row.spacing = 1
+            row.addArrangedSubview(title)
+            row.addArrangedSubview(value)
+            if let status = detail.status, !status.isEmpty {
+                let statusLabel = NSTextField(wrappingLabelWithString: status)
+                statusLabel.font = .systemFont(ofSize: 10)
+                statusLabel.textColor = .labelColor
+                statusLabel.maximumNumberOfLines = 1
+                statusLabel.lineBreakMode = .byTruncatingTail
+                statusLabel.identifier = NSUserInterfaceItemIdentifier("\(identifierPrefix).\(index).status")
+                row.addArrangedSubview(statusLabel)
+            }
+            row.setAccessibilityElement(true)
+            row.setAccessibilityLabel([detail.title, detail.value, detail.status]
+                .compactMap { $0 }.joined(separator: "，"))
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
     }
 
     func preferredContentHeight(maxHeight: CGFloat) -> CGFloat {
@@ -751,7 +1336,7 @@ private final class StatusDetailsDocumentStackView: NSStackView {
 }
 
 @MainActor
-private class StatusDetailsCardView: NSView {
+class StatusDetailsCardView: NSView {
     init(content: NSView? = nil, horizontalPadding: CGFloat = StatusDetailsLayout.cardHorizontalPadding, verticalPadding: CGFloat = StatusDetailsLayout.cardVerticalPadding) {
         super.init(frame: .zero)
         identifier = NSUserInterfaceItemIdentifier("details.card")
@@ -857,13 +1442,16 @@ private final class StatusDetailsQuotaCard: StatusDetailsCardView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(title: String, percent: Int?, resetText: String, stale: Bool, awaitingReset: Bool) {
+    func update(title: String, percent: Int?, resetText: String, stale: Bool,
+                sourceLabel: String?, sourceUpdatedText: String?, awaitingReset: Bool) {
         titleLabel.stringValue = title
         let value = StatusDetailsPresentation.quotaPercent(percent)
         percentLabel.stringValue = StatusDetailsPresentation.quotaPrimaryText(value, stale: stale)
-        secondaryLabel.stringValue = StatusDetailsPresentation.quotaSecondaryText(
+        let secondary = StatusDetailsPresentation.quotaSecondaryText(
             value, stale: stale, awaitingReset: awaitingReset
         )
+        secondaryLabel.stringValue = [sourceLabel, sourceUpdatedText, secondary.isEmpty ? nil : secondary]
+            .compactMap { $0 }.joined(separator: " · ")
         secondaryLabel.isHidden = secondaryLabel.stringValue.isEmpty
         progress.value = value.map(Double.init)
         let statusColor: NSColor
@@ -887,7 +1475,8 @@ private final class StatusDetailsQuotaCard: StatusDetailsCardView {
         resetLabel.toolTip = resetLabel.stringValue
         setAccessibilityElement(true)
         let lowText = warningIcon.isHidden ? "" : "，额度偏低"
-        setAccessibilityLabel("\(title)，\(StatusDetailsPresentation.quotaText(value, stale: stale, awaitingReset: awaitingReset))\(lowText)，\(resetLabel.stringValue)")
+        let sourceText = sourceLabel.map { "，\($0)" } ?? ""
+        setAccessibilityLabel("\(title)，\(StatusDetailsPresentation.quotaText(value, stale: stale, awaitingReset: awaitingReset))\(lowText)\(sourceText)，\(resetLabel.stringValue)")
     }
 }
 
@@ -912,17 +1501,124 @@ private final class StatusDetailsQuotaProgressView: NSView {
 }
 
 @MainActor
-private final class StatusDetailsSpeedCard: StatusDetailsCardView {
+private final class StatusDetailsQuotaForecastCard: StatusDetailsCardView {
+    private static let fieldTitles = [
+        "5h 窗口消耗速度",
+        "7d 窗口消耗速度",
+        "预计 5h 重置时剩余百分比",
+        "建议",
+    ]
+
+    private let rowsStack: NSStackView
+    private let rowStacks: [NSStackView]
+    private let titleLabels: [NSTextField]
+    private let valueLabels: [NSTextField]
+    private let sourceNote: NSTextField
+
+    init() {
+        let titles = Self.fieldTitles.map { NSTextField(labelWithString: $0) }
+        let values = Self.fieldTitles.map { _ in NSTextField(wrappingLabelWithString: "") }
+        let rows = zip(titles, values).map { title, value in
+            let row = NSStackView(views: [title, value])
+            row.orientation = .vertical
+            row.alignment = .leading
+            row.spacing = 3
+            return row
+        }
+        let rowsStack = NSStackView(views: rows)
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 8
+        let sourceNote = NSTextField(labelWithString: "本机记录趋势；账号归属未确认，不代表当前 CLI 额度")
+        let stack = NSStackView(views: [sourceNote, rowsStack])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+
+        self.rowsStack = rowsStack
+        rowStacks = rows
+        titleLabels = titles
+        valueLabels = values
+        self.sourceNote = sourceNote
+        super.init(content: nil)
+
+        identifier = NSUserInterfaceItemIdentifier("details.quotaForecast.card")
+        rowsStack.identifier = NSUserInterfaceItemIdentifier("details.quotaForecast.rows")
+        sourceNote.identifier = NSUserInterfaceItemIdentifier("details.quotaForecast.sourceNote")
+        sourceNote.font = .systemFont(ofSize: 10)
+        sourceNote.textColor = .labelColor
+        for (index, (title, value)) in zip(titleLabels, valueLabels).enumerated() {
+            title.font = .systemFont(ofSize: 11, weight: .medium)
+            title.textColor = .labelColor
+            title.identifier = NSUserInterfaceItemIdentifier("details.quotaForecast.\(index).title")
+
+            value.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+            value.textColor = .labelColor
+            value.lineBreakMode = .byWordWrapping
+            value.maximumNumberOfLines = 2
+            value.preferredMaxLayoutWidth = StatusDetailsLayout.cardInnerWidth
+            value.identifier = NSUserInterfaceItemIdentifier("details.quotaForecast.\(index).value")
+            value.toolTip = nil
+
+            let row = rowStacks[index]
+            row.setAccessibilityElement(true)
+            row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            title.widthAnchor.constraint(equalTo: row.widthAnchor).isActive = true
+            value.widthAnchor.constraint(equalTo: row.widthAnchor).isActive = true
+        }
+        pin(stack, verticalPadding: 9)
+        stack.widthAnchor.constraint(equalTo: widthAnchor, constant: -StatusDetailsLayout.cardHorizontalPadding * 2).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(_ summary: QuotaForecastSummary?) {
+        let rows = StatusDetailsPresentation.quotaForecastRows(summary)
+        for index in rows.indices {
+            let row = rows[index]
+            titleLabels[index].stringValue = row.title
+            valueLabels[index].stringValue = row.value
+            valueLabels[index].toolTip = row.value
+            rowStacks[index].setAccessibilityLabel("\(row.title)，\(row.value)")
+        }
+    }
+}
+
+private final class CodexProbeProgressRelay: @unchecked Sendable {
+    private let handler: @MainActor @Sendable (CodexProbeProgress) -> Void
+
+    init(handler: @escaping @MainActor @Sendable (CodexProbeProgress) -> Void) {
+        self.handler = handler
+    }
+
+    func send(_ progress: CodexProbeProgress) {
+        let handler = handler
+        Task { @MainActor in handler(progress) }
+    }
+}
+
+@MainActor
+final class StatusDetailsSpeedCard: StatusDetailsCardView {
     private let icon = NSImageView(image: NSImage(
         systemSymbolName: "speedometer",
         accessibilityDescription: "AI 速度"
     ) ?? NSImage())
     private let titleLabel = NSTextField(labelWithString: "AI 速度")
     private let measureButton = NSButton(title: "测速", target: nil, action: nil)
+    let intelligenceButton = NSButton(title: "测智", target: nil, action: nil)
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
+    let intelligenceResultLabel = NSTextField(labelWithString: "")
+    let intelligenceCancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private let intelligenceStatusRow = NSStackView()
     private let rowsStack = NSStackView()
     private let footnoteLabel = NSTextField(labelWithString: "")
     var onMeasure: (() -> Void)?
+    var detectIntelligence: (@escaping CodexProbeProgressHandler) async -> CodexModelSwitchResult = { progress in
+        await CodexActiveModelProbe().run(onProgress: progress)
+    }
+    private var intelligenceTask: Task<Void, Never>?
+    private var intelligenceGate = CodexModelSwitchRunGate()
+    private var intelligenceRunID = 0
 
     init() {
         super.init(content: nil)
@@ -946,10 +1642,20 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
         measureButton.widthAnchor.constraint(equalToConstant: 96).isActive = true
         measureButton.setContentHuggingPriority(.required, for: .horizontal)
 
+        intelligenceButton.identifier = NSUserInterfaceItemIdentifier("speed.intelligence")
+        intelligenceButton.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "测智")
+        intelligenceButton.imagePosition = .imageLeading
+        intelligenceButton.bezelStyle = .rounded
+        intelligenceButton.controlSize = .regular
+        intelligenceButton.target = self
+        intelligenceButton.action = #selector(checkIntelligence)
+        intelligenceButton.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        intelligenceButton.setContentHuggingPriority(.required, for: .horizontal)
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        let heading = NSStackView(views: [icon, titleLabel, spacer, measureButton])
+        let heading = NSStackView(views: [icon, titleLabel, spacer, measureButton, intelligenceButton])
         heading.orientation = .horizontal
         heading.alignment = .centerY
         heading.spacing = 6
@@ -962,6 +1668,30 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
         detailLabel.cell?.truncatesLastVisibleLine = true
         detailLabel.identifier = NSUserInterfaceItemIdentifier("speed.detail")
 
+        intelligenceResultLabel.font = .systemFont(ofSize: 11)
+        intelligenceResultLabel.textColor = .labelColor
+        intelligenceResultLabel.identifier = NSUserInterfaceItemIdentifier("speed.intelligence.result")
+        intelligenceResultLabel.isHidden = true
+        intelligenceResultLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        intelligenceCancelButton.identifier = NSUserInterfaceItemIdentifier("speed.intelligence.cancel")
+        intelligenceCancelButton.bezelStyle = .rounded
+        intelligenceCancelButton.controlSize = .small
+        intelligenceCancelButton.target = self
+        intelligenceCancelButton.action = #selector(cancelIntelligence)
+        intelligenceCancelButton.isHidden = true
+        intelligenceCancelButton.setContentHuggingPriority(.required, for: .horizontal)
+        let statusSpacer = NSView()
+        statusSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        statusSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        intelligenceStatusRow.orientation = .horizontal
+        intelligenceStatusRow.alignment = .centerY
+        intelligenceStatusRow.spacing = 6
+        intelligenceStatusRow.addArrangedSubview(intelligenceResultLabel)
+        intelligenceStatusRow.addArrangedSubview(statusSpacer)
+        intelligenceStatusRow.addArrangedSubview(intelligenceCancelButton)
+        intelligenceStatusRow.isHidden = true
+
         rowsStack.orientation = .vertical
         rowsStack.alignment = .leading
         rowsStack.spacing = 4
@@ -971,7 +1701,7 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
         footnoteLabel.textColor = .labelColor
         footnoteLabel.identifier = NSUserInterfaceItemIdentifier("speed.footnote")
 
-        let stack = NSStackView(views: [heading, detailLabel, rowsStack, footnoteLabel])
+        let stack = NSStackView(views: [heading, detailLabel, intelligenceStatusRow, rowsStack, footnoteLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -979,6 +1709,7 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
         NSLayoutConstraint.activate([
             heading.widthAnchor.constraint(equalTo: stack.widthAnchor),
             detailLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            intelligenceStatusRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
             rowsStack.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
     }
@@ -986,6 +1717,50 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     @objc private func measure() { onMeasure?() }
+
+    @objc func checkIntelligence() {
+        guard intelligenceGate.begin() else { return }
+        intelligenceRunID += 1
+        let runID = intelligenceRunID
+        intelligenceButton.isEnabled = false
+        intelligenceButton.title = "测智中…"
+        intelligenceResultLabel.stringValue = CodexProbeProgress.preflight.message
+        intelligenceResultLabel.isHidden = false
+        intelligenceStatusRow.isHidden = false
+        intelligenceCancelButton.title = "取消"
+        intelligenceCancelButton.isEnabled = true
+        intelligenceCancelButton.isHidden = false
+        let relay = CodexProbeProgressRelay { [weak self] progress in
+            guard let self, self.intelligenceRunID == runID, self.intelligenceTask != nil else { return }
+            self.intelligenceResultLabel.stringValue = progress.message
+        }
+        intelligenceTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.detectIntelligence { progress in relay.send(progress) }
+            self.completeIntelligence(result)
+        }
+    }
+
+    @objc func cancelIntelligence() {
+        guard intelligenceTask != nil else { return }
+        intelligenceCancelButton.isEnabled = false
+        intelligenceCancelButton.title = "取消中…"
+        intelligenceResultLabel.stringValue = "正在取消…"
+        intelligenceTask?.cancel()
+    }
+
+    private func completeIntelligence(_ result: CodexModelSwitchResult) {
+        intelligenceTask = nil
+        intelligenceButton.title = "测智"
+        intelligenceButton.isEnabled = true
+        intelligenceResultLabel.stringValue = result.displayMessage
+        intelligenceResultLabel.isHidden = false
+        intelligenceStatusRow.isHidden = false
+        intelligenceCancelButton.isHidden = true
+        intelligenceCancelButton.isEnabled = true
+        intelligenceCancelButton.title = "取消"
+        intelligenceGate.finish()
+    }
 
     func update(_ speed: StatusDetailsSpeed) {
         titleLabel.stringValue = "AI 速度"
@@ -995,6 +1770,7 @@ private final class StatusDetailsSpeedCard: StatusDetailsCardView {
         measureButton.toolTip = helpText
         measureButton.setAccessibilityLabel(speed.isMeasuring ? "测速中" : "测速")
         measureButton.setAccessibilityHelp(helpText)
+        intelligenceButton.toolTip = "使用现有 Codex 登录和当前 Codex 路由发起最多三次短请求，检查主、备用与主模型是否可完成；不发送工作区内容"
 
         let detail: String?
         if speed.hasResult && speed.rows.isEmpty {

@@ -2,9 +2,9 @@
 
 ## Install
 
-GoodBar 0.3.6 provides separate `x86_64` Intel and `arm64` Apple silicon packages for macOS 13 or later. The app is menu-only on unsupported or unknown Mac models. See [hardware compatibility](COMPATIBILITY.md) for the initial Touch Bar model allowlist and Auto/On/Off behavior.
+GoodBar 0.6.5 can build separate `x86_64` Intel and `arm64` Apple silicon packages for macOS 13 or later. The app is menu-only on unsupported or unknown Mac models. See [hardware compatibility](COMPATIBILITY.md) for the initial Touch Bar model allowlist and Auto/On/Off behavior.
 
-1. Build from reviewed source in the [private repository (requires access)](https://github.com/yihuirui/macos-goodbar), or download the package matching your Mac from the [Releases page](https://github.com/yihuirui/macos-goodbar/releases). Preview packages are ad-hoc signed and not notarized.
+1. Build from reviewed source in the [project repository](https://github.com/yihuirui/macos-goodbar), or download the package matching your Mac from the [Releases page](https://github.com/yihuirui/macos-goodbar/releases). Preview packages are ad-hoc signed and not notarized.
 2. Move `GoodBar.app` to `/Applications`.
 3. Open the app and check its status panel. If macOS reports that the app cannot be verified, remember that local builds are ad-hoc signed and not notarized. Do not override Gatekeeper for an artifact you do not trust; building from source is the available review path.
 4. The optional fan helper is not required for the app, system controls, read-only sensors, or AI status. It is available only when the app confirms it is running natively on Intel. Apple silicon packages do not include or install the helper; Apple silicon fan readings are read-only when available. On supported Intel hardware, install the helper only if you intend to try experimental fan control. Use the app's fan-control screen to install or update it; macOS will ask for administrator authorization. The helper is bound to the installed app's code signature. Do not run the installer script yourself with `sudo`.
@@ -18,7 +18,8 @@ Touch Bar mode defaults to **Auto** when no preference is saved. A saved 0.1 `to
 
 - **Fan helper:** installing or updating the helper changes system-level files and registers a privileged background service. Approve the macOS administrator prompt only when you explicitly choose that action. The app does not require helper installation for normal use or read-only sensors.
 - **Play/pause:** clicking this control sends a system-defined macOS media event and requires Accessibility permission. GoodBar requests permission when you click; if it is denied, no event is sent and the controls panel provides a link to Accessibility settings. This is separate from volume, mute, and app switching.
-- **Other macOS access:** grant a system permission only if the OS or a feature you choose requests it and you understand why. Permission availability and prompt wording can differ by macOS version. The app does not need permission to read private AI account credentials.
+- **WorkBuddy accounts:** macOS may ask GoodBar for access to its own Keychain records when you open the quota panel. Add or reauthorize accounts from the panel using WorkBuddy’s official browser flow. [WorkBuddy data handling](PRIVACY.md#workbuddy-accounts)
+- **Other macOS access:** grant a system permission only if the OS or a feature you choose requests it and you understand why. Permission availability and prompt wording can differ by macOS version.
 
 If a permission prompt is cancelled, the affected integration may remain unavailable; the rest of the app can still be used. Reopen the relevant feature from the app when you are ready to authorize it.
 
@@ -32,7 +33,7 @@ If a permission prompt is cancelled, the affected integration may remain unavail
 ## Remove
 
 1. If the fan helper is installed, first request **Automatic** fan control and confirm that the app reports automatic control. Then use the app's **Uninstall Helper** action. The uninstaller attempts to restore automatic mode and retains recovery material if it cannot confirm safe removal. If recovery fails, stop and follow the app's diagnostic instructions; do not delete system recovery files by hand.
-2. Quit GoodBar and remove `/Applications/GoodBar.app`.
+2. To delete authorizations stored by GoodBar, open **额度…** from the app menu or the menu-bar icon’s right-click menu. Remove WorkBuddy accounts under **管理账号与额度…** and remove the OpenCode Go key if you saved one. Then quit GoodBar and remove `/Applications/GoodBar.app`.
 3. App settings and presets are stored under `~/Library/Application Support/GoodBar`. Remove that directory only if you also want to delete those local settings. Review or export anything you want to keep first. Local logs are separate and are not removed by the helper uninstaller.
 
 ## Roll back

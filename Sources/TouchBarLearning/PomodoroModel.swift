@@ -42,17 +42,105 @@ final class PomodoroModel: NSObject {
         let completedToday: Int
         let totalCompleted: Int
         let statsDayStart: TimeInterval
+        let focusDuration: Int
+        let shortBreakDuration: Int
+        let longBreakDuration: Int
+        let todayFocusMinutes: Int
+        let totalFocusMinutes: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case phase
+            case remainingSeconds
+            case isRunning
+            case endDate
+            case completedToday
+            case totalCompleted
+            case statsDayStart
+            case focusDuration
+            case shortBreakDuration
+            case longBreakDuration
+            case todayFocusMinutes
+            case totalFocusMinutes
+        }
+
+        init(
+            phase: Phase,
+            remainingSeconds: Int,
+            isRunning: Bool,
+            endDate: Date?,
+            completedToday: Int,
+            totalCompleted: Int,
+            statsDayStart: TimeInterval,
+            focusDuration: Int,
+            shortBreakDuration: Int,
+            longBreakDuration: Int,
+            todayFocusMinutes: Int,
+            totalFocusMinutes: Int
+        ) {
+            self.phase = phase
+            self.remainingSeconds = remainingSeconds
+            self.isRunning = isRunning
+            self.endDate = endDate
+            self.completedToday = completedToday
+            self.totalCompleted = totalCompleted
+            self.statsDayStart = statsDayStart
+            self.focusDuration = focusDuration
+            self.shortBreakDuration = shortBreakDuration
+            self.longBreakDuration = longBreakDuration
+            self.todayFocusMinutes = todayFocusMinutes
+            self.totalFocusMinutes = totalFocusMinutes
+        }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            phase = try values.decode(Phase.self, forKey: .phase)
+            remainingSeconds = try values.decode(Int.self, forKey: .remainingSeconds)
+            isRunning = try values.decode(Bool.self, forKey: .isRunning)
+            endDate = try values.decodeIfPresent(Date.self, forKey: .endDate)
+            completedToday = try values.decode(Int.self, forKey: .completedToday)
+            totalCompleted = try values.decode(Int.self, forKey: .totalCompleted)
+            statsDayStart = try values.decode(TimeInterval.self, forKey: .statsDayStart)
+            focusDuration = try values.decodeIfPresent(Int.self, forKey: .focusDuration)
+                ?? PomodoroModel.focusDuration
+            shortBreakDuration = try values.decodeIfPresent(Int.self, forKey: .shortBreakDuration)
+                ?? PomodoroModel.shortBreakDuration
+            longBreakDuration = try values.decodeIfPresent(Int.self, forKey: .longBreakDuration)
+                ?? PomodoroModel.longBreakDuration
+            todayFocusMinutes = try values.decodeIfPresent(Int.self, forKey: .todayFocusMinutes) ?? 0
+            totalFocusMinutes = try values.decodeIfPresent(Int.self, forKey: .totalFocusMinutes) ?? 0
+        }
     }
 
-    static let focusDuration = 25 * 60
-    static let shortBreakDuration = 5 * 60
-    static let longBreakDuration = 15 * 60
+    nonisolated static let focusDuration = 25 * 60
+    nonisolated static let shortBreakDuration = 5 * 60
+    nonisolated static let longBreakDuration = 15 * 60
+
+    private var storedFocusDuration = PomodoroModel.focusDuration
+    private var storedShortBreakDuration = PomodoroModel.shortBreakDuration
+    private var storedLongBreakDuration = PomodoroModel.longBreakDuration
+
+    var focusDuration: Int {
+        get { storedFocusDuration }
+        set { setDuration(max(1, newValue), for: .focus) }
+    }
+
+    var shortBreakDuration: Int {
+        get { storedShortBreakDuration }
+        set { setDuration(max(1, newValue), for: .shortBreak) }
+    }
+
+    var longBreakDuration: Int {
+        get { storedLongBreakDuration }
+        set { setDuration(max(1, newValue), for: .longBreak) }
+    }
 
     private(set) var phase: Phase = .focus
     private(set) var remaining = PomodoroModel.focusDuration
     private(set) var isRunning = false
     private(set) var completedToday = 0
     private(set) var totalCompleted = 0
+    private(set) var todayFocusMinutes = 0
+    private(set) var totalFocusMinutes = 0
 
     var onChange: (() -> Void)?
     var onCompletion: ((String, CompletionKind) -> Void)?
@@ -108,7 +196,7 @@ final class PomodoroModel: NSObject {
         stopTimer()
         restoreFailed = false
         phase = .focus
-        remaining = Self.focusDuration
+        remaining = duration(for: .focus)
         persist()
         notifyChange()
     }
@@ -183,10 +271,27 @@ final class PomodoroModel: NSObject {
 
     private func duration(for phase: Phase) -> Int {
         switch phase {
-        case .focus: return Self.focusDuration
-        case .shortBreak: return Self.shortBreakDuration
-        case .longBreak: return Self.longBreakDuration
+        case .focus: return focusDuration
+        case .shortBreak: return shortBreakDuration
+        case .longBreak: return longBreakDuration
         }
+    }
+
+    private func setDuration(_ value: Int, for phase: Phase) {
+        let previousValue = duration(for: phase)
+        guard value != previousValue else { return }
+
+        switch phase {
+        case .focus: storedFocusDuration = value
+        case .shortBreak: storedShortBreakDuration = value
+        case .longBreak: storedLongBreakDuration = value
+        }
+
+        if !isRunning, self.phase == phase, remaining == previousValue {
+            remaining = value
+        }
+        persist()
+        notifyChange()
     }
 
     private func beginRunning() {
@@ -235,12 +340,16 @@ final class PomodoroModel: NSObject {
 
     private func finishPhase() {
         let finishedPhase = phase
+        let finishedDuration = duration(for: finishedPhase)
         stopTimer()
         remaining = 0
 
         if finishedPhase == .focus {
             completedToday += 1
             totalCompleted += 1
+            let focusMinutes = max(0, finishedDuration) / 60
+            todayFocusMinutes += focusMinutes
+            totalFocusMinutes += focusMinutes
 
             let nextPhase: Phase = completedToday.isMultiple(of: 4)
                 ? .longBreak
@@ -251,7 +360,7 @@ final class PomodoroModel: NSObject {
             onCompletion?("专注完成，自动开始\(nextPhase.label)", .focusFinished)
         } else {
             phase = .focus
-            remaining = Self.focusDuration
+            remaining = duration(for: .focus)
             onCompletion?("休息结束，可以开始下一轮专注", .restFinished)
         }
 
@@ -284,9 +393,14 @@ final class PomodoroModel: NSObject {
 
     private func apply(_ state: PersistedState) {
         phase = state.phase
+        storedFocusDuration = max(1, state.focusDuration)
+        storedShortBreakDuration = max(1, state.shortBreakDuration)
+        storedLongBreakDuration = max(1, state.longBreakDuration)
         remaining = max(0, min(state.remainingSeconds, duration(for: state.phase)))
         completedToday = max(0, state.completedToday)
         totalCompleted = max(0, state.totalCompleted)
+        todayFocusMinutes = max(0, state.todayFocusMinutes)
+        totalFocusMinutes = max(0, state.totalFocusMinutes)
         statsDayStart = state.statsDayStart
         refreshDayIfNeeded()
 
@@ -307,6 +421,7 @@ final class PomodoroModel: NSObject {
         guard statsDayStart != today else { return }
         statsDayStart = today
         completedToday = 0
+        todayFocusMinutes = 0
         persist()
     }
 
@@ -334,7 +449,12 @@ final class PomodoroModel: NSObject {
                 endDate: endDate,
                 completedToday: completedToday,
                 totalCompleted: totalCompleted,
-                statsDayStart: statsDayStart
+                statsDayStart: statsDayStart,
+                focusDuration: focusDuration,
+                shortBreakDuration: shortBreakDuration,
+                longBreakDuration: longBreakDuration,
+                todayFocusMinutes: todayFocusMinutes,
+                totalFocusMinutes: totalFocusMinutes
             )
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601

@@ -11,13 +11,14 @@ final class SystemMetricsMonitor: NSObject {
     private let log = MonitorEventLog(url: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GoodBar/system-monitor-events.jsonl"))
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
-    private var machBusy = false, sensorBusy = false, sleeping = false
+    private var machBusy = false, sensorBusy = false, sleeping = false, started = false
     private var nextMach: TimeInterval = 0, nextSensors: TimeInterval = 0
     private var machError: String?
     private var failures = 0, generation = 0
     private var enabled: Set<String> = []
-    var detailed = false
-    var performancePage = false
+    var detailed = false { didSet { samplingDemandDidChange() } }
+    var performancePage = false { didSet { samplingDemandDidChange() } }
+    var hasSamplingTimer: Bool { timer != nil }
     private(set) var history = MetricHistory()
     var cpuTemperatureKey = CoreTemperature.selection
     private(set) var snapshot = MetricsSnapshot()
@@ -33,12 +34,12 @@ final class SystemMetricsMonitor: NSObject {
         let changed = enabled != Set(keys) || self.cpuTemperatureKey != cpuTemperatureKey
         enabled = Set(keys); self.cpuTemperatureKey = cpuTemperatureKey
         if changed { machQueue.async { [reader] in reader.reset() }; generation += 1; nextMach = 0; nextSensors = 0; failures = 0; snapshot = MetricsSnapshot(); temperatureReadings = [:]; history = MetricHistory() }
+        updateSamplingTimer()
         tick()
     }
     func start() {
-        guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        guard !started else { return }
+        started = true
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.setSleeping(true) }
@@ -46,10 +47,12 @@ final class SystemMetricsMonitor: NSObject {
         observers.append(center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.setSleeping(false) }
         })
+        updateSamplingTimer()
         log.record("monitor_started"); tick()
     }
     func stop() {
-        let wasRunning = timer != nil
+        let wasRunning = started
+        started = false
         timer?.invalidate(); timer = nil; generation += 1
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; observers = []
         client.stop(); if wasRunning { log.record("monitor_stopped") }
@@ -61,13 +64,33 @@ final class SystemMetricsMonitor: NSObject {
         tick()
     }
     private func setSleeping(_ value: Bool) {
+        guard started else { return }
         sleeping = value; generation += 1; snapshot = MetricsSnapshot(); temperatureReadings = [:]; client.stop()
         machQueue.async { [reader] in reader.reset() }
         nextMach = 0; nextSensors = 0; failures = 0
+        updateSamplingTimer()
         log.record(value ? "sleep" : "wake"); onChange?(); if !value { tick() }
     }
-    private func tick() {
-        guard !sleeping else { return }
+    private var hasSamplingDemand: Bool { detailed || performancePage || !enabled.isEmpty }
+    private func samplingDemandDidChange() {
+        updateSamplingTimer()
+        if started && !sleeping { tick() }
+    }
+    private func updateSamplingTimer() {
+        guard started && !sleeping && hasSamplingDemand else {
+            timer?.invalidate(); timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick(requiresStarted: true) }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    private func tick(requiresStarted: Bool = false) {
+        guard !sleeping, !requiresStarted || started else { return }
+        guard hasSamplingDemand else { client.stop(); return }
         let now = ProcessInfo.processInfo.systemUptime, gen = generation
         let activeKeys = performancePage ? enabled.union(MetricID.performancePreset) : enabled
         let ids = activeKeys.compactMap(MetricID.init(rawValue:))

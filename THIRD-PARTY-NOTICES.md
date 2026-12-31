@@ -6,6 +6,12 @@ Selected AppleSMC ABI layouts and measurement details in the system-monitoring a
 
 The Stats notice applies to the portions derived from that project. It does not replace or expand the license for original GoodBar contributions or any other third-party material. No Stats application, branding, or privileged helper is bundled.
 
+## codex-model-switch
+
+The session-record verification rules and greeting/signature checks in the active Codex model check follow [uy6i/codex-model-switch](https://github.com/uy6i/codex-model-switch), MIT-licensed, pinned to commit [`57c4bf9345d937ba17b8829b3196898c277c9e1b`](https://github.com/uy6i/codex-model-switch/tree/57c4bf9345d937ba17b8829b3196898c277c9e1b). Copyright (c) 2026 uy6i. The applicable MIT license text is reproduced in [Licenses/codex-model-switch-MIT.txt](Licenses/codex-model-switch-MIT.txt).
+
+GoodBar implements the check in its own Swift code and does not bundle or execute the upstream Python scripts. The notice applies to the adapted session-verification rules and does not replace or expand the license for original GoodBar contributions.
+
 ## Design references
 
 [MTMR](https://github.com/Toxblh/MTMR), [Pock](https://github.com/pock/pock), and [HapticKey](https://github.com/niw/HapticKey) were reviewed as design references. GoodBar borrows no source code from those projects and does not bundle their executables or use them as runtime dependencies. Their licenses do not apply to GoodBar merely because their design ideas were studied. The project is not affiliated with or endorsed by those maintainers.

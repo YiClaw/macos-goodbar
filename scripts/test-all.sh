@@ -17,8 +17,14 @@ run() {
 }
 
 run "AI 速度解析器（61 项）" /bin/zsh scripts/test-agent-speed.sh
+run "WorkBuddy 多账号额度" /bin/zsh scripts/test-workbuddy-quota.sh
+run "Codex 服务端额度" /bin/zsh scripts/test-codex-tools-client.sh
+run "OpenCode Go 额度" /bin/zsh scripts/test-opencode-tools-client.sh
+run "AI 工具汇总" /bin/zsh scripts/test-ai-tools-panel.sh
+run "Codex 主动测智与凭据安全" /bin/zsh scripts/test-codex-model-switch.sh
 run "监控、显示配置与温度（28 + 迁移 + 22 项）" /bin/zsh scripts/test-monitoring.sh
 run "控件与原生设置交互" /bin/zsh scripts/test-controls.sh
+run "智能菜单栏布局" /bin/zsh scripts/test-smart-summary.sh
 run "面板与 Touch Bar 页" /bin/zsh scripts/test-dashboard.sh
 run "状态栏详情弹出面板与浅深主题预览" /bin/zsh scripts/test-status-details.sh
 run "风扇控制模拟（无真实写入）" /bin/zsh scripts/test-fan-control.sh

@@ -4,41 +4,56 @@
 DerivedData/
 build/
 dist/
+dist-*/
 *.app/
 *.xcarchive/
 *.dSYM/
 
-# Local logs and runtime state
+# Release, test and probe artifacts (source-only repository)
+*.zip
+*.zip.sha256
+*.sha256
+*[Bb]uild-[Mm]anifest.txt
 *.log
 *.log.*
-/logs/
-/run-logs/
-.codex-adaptive-agents/
+*.jsonl
+/outputs/
+/rollback/
+.rollback/
+.probe/
+real-probe*/
+logs/
+run-logs/
 
-# Editor and OS noise
-.DS_Store
-*.swp
-*.tmp
+# Local work areas, caches and handoff notes
+.workbuddy-ai/
+.workbuddy/
+.design-tools/
+/DEVELOPMENT.md
 
-# Root-level local secrets/configuration. Keep source JSON fixtures trackable.
+# Local configuration and secrets
 /.env
 /.env.*
 !/.env.example
+/config.toml
+/auth.json
 /credentials.json
 /local-credentials.json
 /secrets.json
 /local-config.json
+*.local.json
+*.local.toml
+*.secret
+*.secrets
+*.key
+*.pem
 /*.p12
 /*.mobileprovision
 /*.privatekey
 /id_rsa
 /id_ed25519
 
-# Local execution and handoff record
-/DEVELOPMENT.md
-
-# Local design-skill reference downloads
-/.design-tools/
-
-# Local build handoff artifacts
-/outputs/
+# Editor and OS noise
+.DS_Store
+*.swp
+*.tmp

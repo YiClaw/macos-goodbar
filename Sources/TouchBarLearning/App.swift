@@ -262,17 +262,44 @@ private enum PomodoroReminderSettings {
     }
 }
 
+enum PomodoroStatusBarClickAction: Equatable {
+    case toggleTimer
+    case showFullMenu
+
+    static func resolve(for eventType: NSEvent.EventType?) -> Self {
+        eventType == .rightMouseUp ? .showFullMenu : .toggleTimer
+    }
+}
+
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchBarDelegate {
     private static let windowItemPrefix = "io.github.yihuirui.goodbar.window."
     private let model: PomodoroModel
     private let codexMonitor = CodexActivityMonitor()
     private let quotaMonitor = CodexQuotaMonitor()
+    var codexLocalQuotaReading: AIToolQuotaReading? {
+        let snapshot = quotaMonitor.snapshot
+        let windows = (snapshot.windows + snapshot.expiredWindows).sorted {
+            ($0.windowDurationMinutes ?? Int.max) < ($1.windowDurationMinutes ?? Int.max)
+        }.map {
+            AIToolQuotaWindow(label: $0.label, remainingPercent: Double($0.remainingPercent),
+                              resetsAt: $0.resetAt, windowDurationMinutes: $0.windowDurationMinutes,
+                              observedAt: $0.observedAt ?? snapshot.updatedAt)
+        }
+        return AIToolQuotaReading(windows: windows, collectedAt: snapshot.updatedAt,
+                                  isLocalRecord: true, accountID: snapshot.accountID)
+    }
+    private let quotaForecastModel = QuotaForecastModel()
     private let devinQuotaMonitor = DevinQuotaMonitor()
     private let agentSpeedMonitor = AgentSpeedMonitor()
     private var agentSpeedMeasurement = StatusDetailsSpeed.unmeasured
     private let tokenMonitor = TokenUsageMonitor()
     private let pluginManager: TouchBarPluginManager
+    private var monitoring = false
+    private var sleeping = false
+    private var mainWindowOpen = false
+    private var detailsOpen = false
+    private var activity: PluginActivityPlan?
     private let healthMonitor: HealthMonitor
     private let metricsMonitor = SystemMetricsMonitor()
     private let fanClient: FanControlClient
@@ -330,7 +357,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         self.healthMonitor = healthMonitor
         self.pluginManager = injectedManager ?? TouchBarPluginManager()
         self.fanClient = injectedFan ?? FanControlClient(capabilities: capabilities)
-        self.model = injectedModel ?? PomodoroModel(stateFileURL: pomodoroStateFileURL, restoreState: resolvedTouchBar)
+        // Pomodoro remains available in menu bar mode, so restore it independently
+        // of the current hardware capabilities.
+        self.model = injectedModel ?? PomodoroModel(stateFileURL: pomodoroStateFileURL)
         self.touchBarEnabled = resolvedTouchBar
 
         let contentRect = NSRect(x: 0, y: 0, width: 520, height: 300)
@@ -353,12 +382,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             touchBarLogger.notice("Touch Bar disabled; running in menu bar mode")
         }
 
+        model.onChange = { [weak self] in
+            // Refresh the status item on every tick without reflowing the Touch Bar.
+            self?.renderAndNotify(remeasureTouchBar: false)
+        }
+        model.onCompletion = { [weak self] message, kind in
+            self?.handlePomodoroCompletion(message, kind: kind)
+        }
+
         guard startMonitoring else { return }
         metricsMonitor.onChange = { [weak self] in
             self?.monitorSettings?.render()
             self?.renderAndNotify(remeasureTouchBar: false)
         }
-        configureMetrics()
         metricsMonitor.start()
         fanClient.onChange = { [weak self] in
             guard let self else { return }
@@ -377,17 +413,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             if signature != self.lastFanHealthSignature { self.lastFanHealthSignature = signature; self.healthMonitor.refresh() }
         }
         fanClient.start()
-        model.onChange = { [weak self] in
-            // A Pomodoro tick only changes the already-fixed-width title. Do not
-            // remeasure and reflow the global Touch Bar once per second.
-            self?.renderAndNotify(remeasureTouchBar: false)
-        }
         codexMonitor.onChange = { [weak self] in
             self?.renderAndNotify()
         }
         quotaMonitor.onChange = { [weak self] in
             self?.renderAndNotify()
         }
+        quotaForecastObserver()
         devinQuotaMonitor.onChange = { [weak self] in
             self?.renderAndNotify()
         }
@@ -400,12 +432,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         pluginManager.onChange = { [weak self] in
             self?.renderAndNotify()
         }
-        model.onCompletion = { [weak self] message, kind in
-            self?.handlePomodoroCompletion(message, kind: kind)
-        }
-        codexMonitor.start()
-        quotaMonitor.start()
-        pluginManager.start()
+        monitoring = true
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(pausePlugins(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(resumePlugins(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        applyPluginActivity()
+        pluginManager.start(touchBarEnabled: self.touchBarEnabled)
         render()
     }
 
@@ -420,8 +452,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        setMainWindowOpen(true)
         model.refresh()
-        codexMonitor.refresh()
         refreshUsageStatus()
         healthMonitor.refresh()
     }
@@ -434,6 +466,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
     }
 
     func stopMonitoring() {
+        monitoring = false
+        let center = NSWorkspace.shared.notificationCenter
+        center.removeObserver(self, name: NSWorkspace.willSleepNotification, object: nil)
+        center.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         touchBarLayoutCheckWorkItem?.cancel()
         touchBarLayoutCheckWorkItem = nil
         codexMonitor.stop()
@@ -514,7 +550,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
     }
 
     func refreshUsageStatus() {
-        quotaMonitor.refresh()
         devinQuotaMonitor.refresh()
         tokenMonitor.refresh()
     }
@@ -525,7 +560,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             return error
         }
 
-        configureMetrics()
+        applyPluginActivity()
         if touchBarEnabled {
             installTouchBar()
         }
@@ -542,6 +577,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
 
     func pomodoroMenuTitle() -> String {
         model.menuText
+    }
+
+    func pomodoroFocusDuration() -> Int { model.focusDuration }
+    func pomodoroShortBreakDuration() -> Int { model.shortBreakDuration }
+    func pomodoroLongBreakDuration() -> Int { model.longBreakDuration }
+
+    func setPomodoroDurations(focusMinutes: Int, shortBreakMinutes: Int, longBreakMinutes: Int) {
+        model.focusDuration = focusMinutes * 60
+        model.shortBreakDuration = shortBreakMinutes * 60
+        model.longBreakDuration = longBreakMinutes * 60
+        onChange?()
     }
 
     /// 详情页的一次性测速：后台读取，完成后保留结果；不依赖也不改变常驻轮询。
@@ -603,9 +649,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             metricsMonitor.performancePage = false
             fanClient.quickControlsVisible = false
         }
-        configureMetrics()
-        if touchBarEnabled { installTouchBar() }
+        applyPluginActivity()
+        if touchBarEnabled {
+            installTouchBar()
+            if let bar = globalTouchBar { onTouchBarRebuilt?(bar) }
+        }
         renderAndNotify()
+        healthMonitor.refresh()
     }
 
     func exportedPreset() -> GoodBarLayoutPreset {
@@ -619,23 +669,72 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         )
     }
 
-    func statusDetailsSnapshot(menuBarMode: Bool) -> StatusDetailsSnapshot {
+    func statusDetailsSnapshot(menuBarMode: Bool,
+                               codexServerReading: AIToolQuotaReading? = nil,
+                               codexServerScopeConfirmed: Bool = false,
+                               codexServerIssue: AIToolReadError? = nil,
+                               codexIsRefreshing: Bool = false,
+                               codexLocalReading: AIToolQuotaReading? = nil,
+                               additionalQuotaDetails: [StatusDetailsQuotaDetail] = [],
+                               magpieAccounts: [MagpieCodexAccount] = [],
+                               magpieSelectedAccountKey: String? = nil,
+                               magpieIssue: String? = nil,
+                               magpieReadStatusText: String = "等待读取 Magpie 缓存") -> StatusDetailsSnapshot {
         let quota = quotaMonitor.snapshot
         let token = tokenMonitor.snapshot
         let metricSnapshot = metricsMonitor.snapshot
-        let quotaHasData = !quota.windows.isEmpty
-        let quotaWindows = [
-            StatusDetailsQuotaWindow(
-                title: "5 小时",
-                remainingPercent: quota.windows.first(where: { $0.label == "5小时" })?.remainingPercent,
-                resetText: quota.windows.first(where: { $0.label == "5小时" })?.resetText ?? "重置时间未知"
-            ),
-            StatusDetailsQuotaWindow(
-                title: "7 天",
-                remainingPercent: quota.windows.first(where: { $0.label == "7天" })?.remainingPercent,
-                resetText: quota.windows.first(where: { $0.label == "7天" })?.resetText ?? "重置时间未知"
-            ),
-        ]
+        let now = Date()
+        let serverQuotaWindows = StatusDetailsPresentation.codexQuotaWindows(
+            serverReading: codexServerReading,
+            serverScopeConfirmed: codexServerScopeConfirmed,
+            serverIssue: codexServerIssue,
+            localReading: codexLocalReading,
+            localIsStale: quota.isStale,
+            now: now
+        )
+        let localQuotaWindows = StatusDetailsPresentation.localCodexQuotaWindows(
+            reading: codexLocalReading,
+            isStale: quota.isStale,
+            awaitingReset: quota.awaitingReset,
+            now: now
+        )
+        let hasLocalHistory = codexLocalReading?.windows.isEmpty == false || quota.awaitingReset
+        let hasCurrentServerReading = codexServerScopeConfirmed && codexServerReading?.windows.isEmpty == false
+        let quotaWindows = hasCurrentServerReading ? serverQuotaWindows : localQuotaWindows
+        let localIsConfirmedSameAccount = hasCurrentServerReading
+            && codexServerReading?.accountID?.isEmpty == false
+            && codexLocalReading?.isLocalRecord == true
+            && codexLocalReading?.accountID == codexServerReading?.accountID
+        let localQuotaDetails = hasCurrentServerReading && hasLocalHistory && !localIsConfirmedSameAccount
+            ? StatusDetailsPresentation.localCodexQuotaDetails(localQuotaWindows)
+            : []
+        let quotaHeading: String
+        if !magpieAccounts.isEmpty {
+            quotaHeading = "Codex · Magpie 账号额度"
+        } else if !hasCurrentServerReading && !hasLocalHistory {
+            quotaHeading = "Codex · Magpie 本机额度"
+        } else if hasCurrentServerReading {
+            quotaHeading = "Codex · 当前 CLI 账号"
+        } else {
+            quotaHeading = "Codex · 本机记录（账号范围未确认）"
+        }
+        var quotaDetails = additionalQuotaDetails
+        if codexServerScopeConfirmed, let codexServerReading {
+            for window in codexServerReading.windows
+            where StatusDetailsPresentation.codexWindowTitle(durationMinutes: window.windowDurationMinutes) == nil {
+                let percent = Int(min(100, max(0, window.remainingPercent)).rounded())
+                let updatedAt = window.observedAt ?? codexServerReading.collectedAt
+                let stale = updatedAt.map { now.timeIntervalSince($0) >= 5 * 60 || $0 > now.addingTimeInterval(60) } ?? true
+                let expired = window.resetsAt.map { $0 <= now } == true
+                quotaDetails.append(.init(
+                    title: "Codex · \(window.label)",
+                    value: "剩余 \(percent)%",
+                    status: ([expired ? "窗口已重置" : nil, stale ? "服务端历史读数" : "服务端读数"]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        + " · \(updatedAt.map { "更新于\(CodexQuotaSnapshot.ageText($0, now: now))" } ?? "更新时间未知")"
+                ))
+            }
+        }
 
         var metrics: [StatusDetailsMetric] = []
         if let reading = metricSnapshot.readings[MetricID.cpu.rawValue],
@@ -678,11 +777,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             fanNote = "风扇能力未知，仅显示已有只读读数"
         }
 
+        let populatedQuotaWindows = quotaWindows.filter { $0.remainingPercent != nil }
+        let quotaIsStale = !populatedQuotaWindows.isEmpty
+            && populatedQuotaWindows.allSatisfy { $0.isStale ?? true }
+        let quotaAwaitingReset = populatedQuotaWindows.isEmpty && quotaWindows.contains(where: \.awaitingReset)
+        let quotaReadStatusText = StatusDetailsPresentation.codexReadStatusText(
+            isRefreshing: codexIsRefreshing, issue: codexServerIssue
+        )
         let quotaUpdatedText: String
-        if !quotaHasData {
-            quotaUpdatedText = "暂未获取数据"
+        if let readStatus = quotaReadStatusText {
+            quotaUpdatedText = readStatus
+        } else if let readingAt = hasCurrentServerReading ? codexServerReading?.collectedAt : nil {
+            quotaUpdatedText = "服务端更新于\(CodexQuotaSnapshot.ageText(readingAt, now: now))"
+        } else if hasLocalHistory,
+                  let localAt = codexLocalReading?.collectedAt,
+                  quotaWindows.contains(where: { $0.sourceLabel == "本机记录" }) {
+            quotaUpdatedText = "本机记录更新于\(CodexQuotaSnapshot.ageText(localAt, now: now))"
+        } else if quotaAwaitingReset {
+            quotaUpdatedText = "额度窗口已重置，等待新读数"
         } else {
-            quotaUpdatedText = quota.updatedAgeText.map { "更新于\($0)" } ?? "更新时间未知"
+            quotaUpdatedText = "暂未获取数据"
         }
         let tokenUpdatedText: String
         if token.tokens == nil {
@@ -694,8 +808,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         return StatusDetailsSnapshot(
             modeLabel: menuBarMode ? "菜单栏模式" : "Touch Bar 模式",
             quotaWindows: quotaWindows,
-            quotaIsStale: quotaHasData && quota.isStale,
-            quotaAwaitingReset: quota.windows.isEmpty && quota.awaitingReset,
+            quotaIsStale: quotaIsStale,
+            quotaAwaitingReset: quotaAwaitingReset,
             quotaUpdatedText: quotaUpdatedText,
             tokenShortText: StatusDetailsPresentation.shortTokenText(token.tokens),
             tokenExactText: token.tokens.map { "完整值 \(StatusDetailsPresentation.exactTokenText($0))" } ?? "暂无数据",
@@ -703,7 +817,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             tokenIsStale: token.tokens != nil && token.stale,
             metrics: metrics,
             fanNote: fanNote,
-            speed: agentSpeedMeasurement
+            speed: agentSpeedMeasurement,
+            quotaForecast: quotaForecastSummary(),
+            quotaDetails: quotaDetails,
+            quotaHeading: quotaHeading,
+            localQuotaDetails: localQuotaDetails,
+            quotaReadStatusText: quotaReadStatusText,
+            magpieAccounts: magpieAccounts,
+            magpieSelectedAccountKey: magpieSelectedAccountKey,
+            magpieIssue: magpieIssue,
+            magpieReadStatusText: magpieReadStatusText
         )
     }
 
@@ -711,11 +834,79 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         deviceCapabilities.processArchitecture == "arm64" || deviceCapabilities.hostSupportsArm64 == true
     }
 
+    private func quotaForecastObserver() {
+        let now = Date()
+        let snapshot = quotaMonitor.snapshot
+        for window in snapshot.windows {
+            let forecastWindow: QuotaForecastWindow = window.label == "5小时" ? .fiveHour : .sevenDay
+            try? quotaForecastModel.record(
+                remainingPercent: window.remainingPercent,
+                for: forecastWindow,
+                resetAt: window.resetAt,
+                sampledAt: now
+            )
+        }
+    }
+
+    private func quotaForecastSummary() -> QuotaForecastSummary? {
+        let snapshot = quotaMonitor.snapshot
+        let now = Date()
+        let fiveHourWindow = snapshot.windows.first { $0.label == "5小时" }
+        let sevenDayWindow = snapshot.windows.first { $0.label == "7天" }
+        let fiveHourRate = quotaForecastModel.consumptionRatePercentPerHour(for: .fiveHour, at: now)
+        let sevenDayRate = quotaForecastModel.consumptionRatePercentPerHour(for: .sevenDay, at: now)
+        guard fiveHourWindow != nil || sevenDayWindow != nil else { return nil }
+        guard fiveHourRate != nil || sevenDayRate != nil else { return nil }
+
+        let projectedRemaining: Double?
+        if let window = fiveHourWindow, let rate = fiveHourRate {
+            projectedRemaining = QuotaForecastModel.projectedRemainingPercent(
+                currentRemainingPercent: Double(window.remainingPercent),
+                consumptionRatePercentPerHour: rate,
+                at: now,
+                resetAt: window.resetAt
+            )
+        } else if let window = sevenDayWindow, let rate = sevenDayRate {
+            projectedRemaining = QuotaForecastModel.projectedRemainingPercent(
+                currentRemainingPercent: Double(window.remainingPercent),
+                consumptionRatePercentPerHour: rate,
+                at: now,
+                resetAt: window.resetAt
+            )
+        } else {
+            projectedRemaining = nil
+        }
+
+        let recommendedRate: Double?
+        if let window = fiveHourWindow {
+            recommendedRate = QuotaForecastModel.suggestedConsumptionRatePercentPerHour(
+                currentRemainingPercent: Double(window.remainingPercent),
+                at: now,
+                resetAt: window.resetAt
+            )
+        } else if let window = sevenDayWindow {
+            recommendedRate = QuotaForecastModel.suggestedConsumptionRatePercentPerHour(
+                currentRemainingPercent: Double(window.remainingPercent),
+                at: now,
+                resetAt: window.resetAt
+            )
+        } else {
+            recommendedRate = nil
+        }
+
+        return QuotaForecastSummary(
+            fiveHourRatePerHour: fiveHourRate ?? 0,
+            sevenDayRatePerHour: sevenDayRate ?? 0,
+            projectedRemainingAtReset: projectedRemaining ?? 0,
+            recommendedRatePerHour: recommendedRate ?? 0,
+            hasEnoughData: projectedRemaining != nil && recommendedRate != nil
+        )
+    }
+
     func refreshStatusDetails() {
-        codexMonitor.refresh()
-        quotaMonitor.refresh()
-        devinQuotaMonitor.refresh()
-        tokenMonitor.refresh()
+        quotaForecastObserver()
+        if activity?.devin == true { devinQuotaMonitor.refresh() }
+        if activity?.tokens == true { tokenMonitor.refresh() }
         if agentSpeedMonitor.isEnabled { agentSpeedMonitor.refresh() }
         metricsMonitor.refresh()
     }
@@ -736,21 +927,70 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         }
     }
 
-    private func configureMetrics() {
-        tokenMonitor.setEnabled((pluginManager.visibleKeys + pluginManager.menuKeys).contains(TouchBarPluginKey.todayTokens))
-        devinQuotaMonitor.setEnabled((pluginManager.visibleKeys + pluginManager.menuKeys).contains(TouchBarPluginKey.devinUsage7d))
-        agentSpeedMonitor.setEnabled(
-            pluginManager.menuKeys.contains(TouchBarPluginKey.agentSpeed)
-                || (touchBarEnabled && pluginManager.visibleKeys.contains(TouchBarPluginKey.agentSpeed))
+    private func applyPluginActivity() {
+        guard monitoring else { return }
+        let plan = PluginActivityPlan(
+            activeKeys: pluginManager.activeKeys(touchBarEnabled: touchBarEnabled),
+            mainWindow: mainWindowOpen, details: detailsOpen, sleeping: sleeping
         )
-        metricsMonitor.configure(keys: pluginManager.visibleKeys + pluginManager.menuKeys, cpuTemperatureKey: pluginManager.selectedCPUTemperatureKey)
+        let previous = activity
+        activity = plan
+        if previous?.codex != plan.codex {
+            if plan.codex { codexMonitor.start() } else { codexMonitor.stop() }
+        }
+        if previous?.quota != plan.quota {
+            quotaMonitor.stop()
+        }
+        if previous?.tokens != plan.tokens { tokenMonitor.setEnabled(plan.tokens) }
+        if previous?.devin != plan.devin { devinQuotaMonitor.setEnabled(plan.devin) }
+        if previous?.speed != plan.speed { agentSpeedMonitor.setEnabled(plan.speed) }
+        // SystemMetricsMonitor observes sleep itself. Keep its history when
+        // unrelated display settings or transient panels change.
+        if !sleeping && (previous?.metrics != plan.metrics ||
+                          metricsMonitor.cpuTemperatureKey != pluginManager.selectedCPUTemperatureKey) {
+            metricsMonitor.configure(keys: plan.metrics, cpuTemperatureKey: pluginManager.selectedCPUTemperatureKey)
+        }
+    }
+
+    @objc private func pausePlugins(_ notification: Notification) {
+        guard monitoring, !sleeping else { return }
+        sleeping = true
+        pluginManager.stop()
+        applyPluginActivity()
+    }
+
+    @objc private func resumePlugins(_ notification: Notification) {
+        guard monitoring, sleeping else { return }
+        sleeping = false
+        applyPluginActivity()
+        pluginManager.start(touchBarEnabled: self.touchBarEnabled)
+        model.refresh()
+    }
+
+    private func setMainWindowOpen(_ open: Bool) {
+        guard mainWindowOpen != open else { return }
+        mainWindowOpen = open
+        applyPluginActivity()
+    }
+
+    func windowWillClose(_ notification: Notification) { setMainWindowOpen(false) }
+    func windowDidMiniaturize(_ notification: Notification) { setMainWindowOpen(false) }
+    func windowDidDeminiaturize(_ notification: Notification) { setMainWindowOpen(true) }
+
+    func setDetailsOpen(_ open: Bool) {
+        guard detailsOpen != open else { return }
+        detailsOpen = open
+        applyPluginActivity()
+        if open && monitoring && !sleeping {
+            metricsMonitor.refresh()
+        }
     }
 
     func showMonitorSettings(showDetails: Bool = false) {
         if monitorSettings == nil {
             monitorSettings = MonitorSettingsWindow(manager: pluginManager, monitor: metricsMonitor, preview: { [weak self] key in self?.displayText(for: key) ?? "--" }, didSave: { [weak self] in
                 guard let self else { return }
-                self.configureMetrics()
+                self.applyPluginActivity()
                 if self.touchBarEnabled {
                     self.installTouchBar()
                     if let bar = self.globalTouchBar { self.onTouchBarRebuilt?(bar) }
@@ -819,27 +1059,55 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         else { showMonitorSettings(showDetails: true) }
     }
 
-    func usesLegacyPomodoroStatusItem() -> Bool { touchBarEnabled && pluginManager.configuration.version == nil }
+    func shouldShowPomodoroStatusBarItem() -> Bool {
+        pluginManager.menuKeys.contains(TouchBarPluginKey.pomodoro)
+    }
 
     func statusBarSummaryText() -> String {
         statusBarSummaryPresentation().accessibilityText
     }
 
-    func statusBarSummaryPresentation(screenWidth: CGFloat? = nil) -> StatusBarSummaryPresentation {
-        let keys = pluginManager.menuKeys.filter {
-            touchBarEnabled && !usesLegacyPomodoroStatusItem() || $0 != TouchBarPluginKey.pomodoro
-        }
-        let resolvedScreenWidth = screenWidth ?? NSScreen.main?.frame.width
-        let preferredWidth = GoodBarRuntimeConfiguration.preferredSummaryWidth(
-            forScreenWidth: resolvedScreenWidth,
-            mode: GoodBarRuntimeConfiguration.menuBarWidthMode()
+    func statusBarSummaryPresentation(screenWidth: CGFloat? = nil,
+                                      magpieAccount: MagpieCodexAccount? = nil) -> StatusBarSummaryPresentation {
+        let mode = GoodBarRuntimeConfiguration.menuBarWidthMode()
+        let smart = mode == .smart
+        let selected = pluginManager.menuKeys.filter { $0 != TouchBarPluginKey.pomodoro }
+        var keys = smart ? SmartMenu.visibleKeys(selected, metrics: metricsMonitor.snapshot,
+            thresholds: pluginManager.configuration.metricThresholds ?? [:]) : selected
+        // The Codex icon is drawn at a fixed position on the left, so keep the
+        // Codex quota values first to place each percentage beside the icon.
+        keys = StatusBarSummaryPresentation.pairedCodexQuotaKeys(keys)
+        let width = GoodBarRuntimeConfiguration.preferredSummaryWidth(
+            forScreenWidth: screenWidth ?? NSScreen.main?.frame.width, mode: mode
         )
-        if let preferredWidth {
-            return StatusBarSummaryPresentation.make(keys: keys, maximumItemWidth: preferredWidth) {
-                self.displayText(for: $0)
+        return StatusBarSummaryPresentation.make(keys: keys, maximumItemWidth: width, smart: smart) { key in
+            let value = key == TouchBarPluginKey.gptUsage && magpieAccount != nil
+                ? Self.magpieStatusBarText(magpieAccount!) : self.displayText(for: key)
+            guard smart else { return value }
+            switch key {
+            case TouchBarPluginKey.gptUsage, TouchBarPluginKey.gptUsage7d:
+                if magpieAccount != nil { return value }
+                let quota = self.quotaMonitor.snapshot
+                let label = key == TouchBarPluginKey.gptUsage ? "5小时" : "7天"
+                let current = quota.windows.first { $0.label == label }
+                return SmartMenu.quotaText(value, remaining: current?.remainingPercent, stale: quota.isStale)
+            case TouchBarPluginKey.devinUsage7d:
+                let quota = self.devinQuotaMonitor.snapshot
+                return SmartMenu.quotaText(value, remaining: quota.remainingPercent, stale: quota.isStale || quota.awaitingReset)
+            default: return value
             }
         }
-        return StatusBarSummaryPresentation.make(keys: keys) { self.displayText(for: $0) }
+    }
+
+    private static func magpieStatusBarText(_ account: MagpieCodexAccount) -> String {
+        func text(_ duration: Int, label: String) -> String {
+            guard let window = account.windows.first(where: { $0.durationMinutes == duration }) else {
+                return "\(label):--"
+            }
+            let value = Int(min(100, max(0, window.remainingPercent)).rounded())
+            return "\(label):\(value)%\(window.isStale() ? "~" : "")"
+        }
+        return text(300, label: "5h") + " " + text(10_080, label: "7d")
     }
 
     func pomodoroStatusBarAttributedText() -> NSAttributedString {
@@ -847,7 +1115,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
             .foregroundColor: NSColor.white,
         ]
-        return NSAttributedString(string: model.statusBarSummaryText, attributes: attributes)
+        let idle = !model.isRunning && model.phase == .focus && model.remaining == PomodoroModel.focusDuration
+        let text = SmartMenu.timerText(model.statusBarSummaryText, idle: idle,
+                                       smart: GoodBarRuntimeConfiguration.menuBarWidthMode() == .smart)
+        return NSAttributedString(string: text, attributes: attributes)
     }
 
     private var statusBarQuotaText: String {
@@ -868,7 +1139,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             gptUsageWindowText,
             tokenMonitor.snapshot.menuText,
         ]
-        if touchBarEnabled { lines.append(model.menuText) }
+        if pluginManager.menuKeys.contains(TouchBarPluginKey.pomodoro) {
+            lines.append(model.menuText)
+        }
         copyToPasteboard(lines.joined(separator: "\n"))
     }
 
@@ -904,11 +1177,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             pomodoroPhase: model.phase.rawValue,
             pomodoroCompletedToday: model.completedToday,
             remainingSeconds: model.remaining,
-            codexStatus: codexMonitor.snapshot.state.rawValue,
-            codexUpdatedAt: codexMonitor.snapshot.updatedAt,
-            quotaRemainingPercent: quotaMonitor.snapshot.remainingPercent,
-            quotaMinimumRemainingPercent: quotaMonitor.snapshot.minimumRemainingPercent,
-            quotaResetAt: quotaMonitor.snapshot.resetAt,
+            codexStatus: activity?.codex == true ? codexMonitor.snapshot.state.rawValue : "off",
+            codexUpdatedAt: activity?.codex == true ? codexMonitor.snapshot.updatedAt : nil,
+            quotaRemainingPercent: activity?.quota == true ? quotaMonitor.snapshot.remainingPercent : nil,
+            quotaMinimumRemainingPercent: activity?.quota == true ? quotaMonitor.snapshot.minimumRemainingPercent : nil,
+            quotaResetAt: activity?.quota == true ? quotaMonitor.snapshot.resetAt : nil,
             todayTokens: tokenMonitor.snapshot.tokens,
             todayTokensUpdatedAt: tokenMonitor.snapshot.updatedAt,
             todayTokensStale: tokenMonitor.snapshot.stale,
@@ -926,7 +1199,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
             betterTouchToolInstalled: betterTouchToolInstalled,
             betterTouchToolRunning: betterTouchToolRunning,
             expectedTouchBarItemCount: activeTouchBarIdentifiers.count,
-            visibleMetricKeys: pluginManager.visibleKeys.filter { MetricID(rawValue: $0) != nil },
+            visibleMetricKeys: activity?.metrics ?? [],
             metricSampledAt: metricsMonitor.snapshot.readings.mapValues(\.sampledAt),
             sensorError: metricsMonitor.snapshot.sensorError,
             fanControlPhase: fanClient.status?.phase.rawValue,
@@ -1339,14 +1612,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
         contentView.addSubview(shortBreakButton)
         contentView.addSubview(longBreakButton)
         contentView.addSubview(resetButton)
-        if !touchBarEnabled {
-            statusLabel.isHidden = true
-            statsLabel.isHidden = true
-            actionButton.isHidden = true
-            shortBreakButton.isHidden = true
-            longBreakButton.isHidden = true
-            resetButton.isHidden = true
-        }
     }
 
     private func makeButton(title: String, x: CGFloat, width: CGFloat, action: Selector) -> NSButton {
@@ -1826,6 +2091,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTouchB
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: MainWindowController!
+    private lazy var workBuddyAccounts = WorkBuddyQuotaAccounts(
+        vault: WorkBuddyQuotaKeychain(), service: WorkBuddyQuotaAPI.live()
+    )
+    private lazy var workBuddyQuotaWindow = WorkBuddyQuotaWindow(accounts: workBuddyAccounts)
+    private lazy var aiToolsPanelModel = AIToolsPanelModel(
+        sources: GoodBarCodexQuotaSource.live(), openCodeKeys: OpenCodeGoKeychain(), workBuddyAccounts: workBuddyAccounts,
+        codexLocalReading: { [weak self] in self?.windowController?.codexLocalQuotaReading }
+    )
+    private lazy var aiToolsWindow = AIToolsWindow(
+        model: aiToolsPanelModel,
+        openWorkBuddyQuota: { [weak self] in self?.workBuddyQuotaWindow.present() }
+    )
     private var pomodoroStatusItem: NSStatusItem?
     private var statusItem: NSStatusItem!
     private var statusItemSourceIcon: NSImage?
@@ -1841,11 +2118,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pomodoroPopupMenuItem: NSMenuItem?
     private var fanControlMenuItem: NSMenuItem?
     private var fanHelperMenuItem: NSMenuItem?
+    private var statusBarQuotaAccountMenuItem: NSMenuItem?
     private var healthStatusIcon = "⚡…"
     private var statusBarVisibilityTimer: Timer?
     private var appUsesTouchBar = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CodexActiveModelProbe.cleanupStaleArtifacts()
         StandardStreamLogLimiter.shared.start()
         installBundleApplicationIcon()
         let capabilities = GoodBarDeviceCapabilities.current
@@ -1858,6 +2137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         healthMonitor = HealthMonitor()
         windowController = MainWindowController(healthMonitor: healthMonitor, touchBarEnabled: appUsesTouchBar, deviceCapabilities: capabilities)
+        // Restore the persisted quota timer independently from its window. The
+        // model reads settings only; account access waits for a scheduled tick.
+        _ = aiToolsPanelModel
         installApplicationMenu()
         if appUsesTouchBar,
            let touchBar = windowController.touchBarForGlobalPresentation() {
@@ -1869,7 +2151,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        if appUsesTouchBar {
         pomodoroStatusItem = NSStatusBar.system.statusItem(
             withLength: NSStatusItem.variableLength
         )
@@ -1880,16 +2161,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "io.github.yihuirui.goodbar.pomodoro"
         )
         pomodoroStatusItem?.button?.target = self
-        pomodoroStatusItem?.button?.action = #selector(startPomodoroFromStatusBar)
-        pomodoroStatusItem?.button?.sendAction(on: [.leftMouseUp])
+        pomodoroStatusItem?.button?.action = #selector(handlePomodoroStatusItemAction)
+        pomodoroStatusItem?.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         pomodoroStatusItem?.button?.title = "🍅--"
         pomodoroStatusItem?.button?.font = .monospacedDigitSystemFont(
             ofSize: 12,
             weight: .medium
         )
         pomodoroStatusItem?.button?.contentTintColor = NSColor.white
-        pomodoroStatusItem?.button?.toolTip = "点击开始番茄钟"
-        }
+        pomodoroStatusItem?.button?.toolTip = "点击开始/暂停番茄钟；右键打开完整菜单"
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = NSStatusItem.AutosaveName(
@@ -1965,7 +2245,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presetMenu.addItem(exportPreset)
         presetParent.submenu = presetMenu
         menu.addItem(presetParent)
-        addPomodoroMenuItems(to: menu, enabled: appUsesTouchBar)
+        menu.addItem(.separator())
+        addQuotaMenuItem(to: menu)
+        let accountParent = NSMenuItem(title: "菜单栏显示账号", action: nil, keyEquivalent: "")
+        accountParent.submenu = NSMenu(title: "菜单栏显示账号")
+        statusBarQuotaAccountMenuItem = accountParent
+        menu.addItem(accountParent)
+        addPomodoroMenuItems(to: menu)
 
         menu.addItem(.separator())
         let diagnosticsParent = NSMenuItem(title: "诊断与恢复", action: nil, keyEquivalent: "")
@@ -2032,16 +2318,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = self?.healthMonitor.refresh()
         }
         let details = StatusDetailsPopoverController(
-            snapshot: windowController.statusDetailsSnapshot(menuBarMode: !appUsesTouchBar)
+            snapshot: currentStatusDetailsSnapshot()
         )
         details.onMore = { [weak self] in self?.showFullStatusMenu() }
         details.onPerformanceDetails = { [weak self] in
             self?.windowController.showMonitorSettings(showDetails: true)
         }
         details.onDisplaySettings = { [weak self] in self?.windowController.showMonitorSettings() }
-        details.onRefresh = { [weak self] in self?.windowController.refreshStatusDetails() }
+        details.onVisibilityChange = { [weak self] visible in
+            guard let self else { return }
+            self.windowController.setDetailsOpen(visible)
+            if visible { Task { await self.aiToolsPanelModel.refreshQuotaForPopover() } }
+        }
+        details.onRefresh = { [weak self] in
+            guard let self else { return }
+            self.windowController.refreshStatusDetails()
+            Task { await self.aiToolsPanelModel.refreshAllQuota() }
+        }
+        details.onSelectMagpieAccount = { [weak self] key in
+            self?.aiToolsPanelModel.selectMagpieAccount(key)
+        }
+        details.onRefreshMagpieAll = { [weak self] in
+            guard let self else { return }
+            Task { await self.aiToolsPanelModel.refreshMagpieAll() }
+        }
+        details.onRefreshMagpieAccount = { [weak self] key in
+            guard let self else { return }
+            Task { await self.aiToolsPanelModel.refreshMagpieAccount(key) }
+        }
+        details.onExpandOtherToolQuotas = { [weak self] in
+            guard let self else { return }
+            Task { await self.aiToolsPanelModel.prepareOtherToolQuotaCache() }
+        }
+        details.onRefreshOtherToolQuotas = { [weak self] in
+            guard let self else { return }
+            Task { await self.aiToolsPanelModel.refreshOtherToolQuotas() }
+        }
+        details.onFreshnessTick = { [weak self] in
+            guard let self else { return }
+            Task { await self.aiToolsPanelModel.refreshMagpieAfterResetIfNeeded() }
+        }
         details.onMeasureSpeed = { [weak self] in self?.windowController.measureAgentSpeed() }
         statusDetailsPopover = details
+        aiToolsPanelModel.onQuotaChange = { [weak self] in
+            self?.renderMenuControls()
+            self?.updateStatusDetailsQuota()
+        }
+        workBuddyAccounts.addChangeObserver { [weak self] in self?.updateStatusDetailsQuota() }
         renderMenuControls()
         windowController.startCollapsed()
         globalTouchBarPresenter?.start()
@@ -2069,6 +2392,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = icon
     }
 
+    private func currentStatusDetailsSnapshot() -> StatusDetailsSnapshot {
+        windowController.statusDetailsSnapshot(
+            menuBarMode: !appUsesTouchBar,
+            additionalQuotaDetails: otherAIToolQuotaDetails(),
+            magpieAccounts: aiToolsPanelModel.magpieAccounts,
+            magpieSelectedAccountKey: aiToolsPanelModel.selectedMagpieAccountKey,
+            magpieIssue: aiToolsPanelModel.magpieIssue,
+            magpieReadStatusText: aiToolsPanelModel.magpieReadStatusText
+        )
+    }
+
+    private func updateStatusDetailsQuota() {
+        statusDetailsPopover?.update(currentStatusDetailsSnapshot())
+    }
+
+    private func otherAIToolQuotaDetails() -> [StatusDetailsQuotaDetail] {
+        var details: [StatusDetailsQuotaDetail] = []
+        let accounts = aiToolsPanelModel.workBuddyAccounts
+        for account in accounts.accounts {
+            let title = "\(account.id.product.title) · \(account.name)"
+            let quota = account.quota
+            let value: String
+            if let quota {
+                var components: [String] = []
+                if quota.unlimited { components.append("不限量") }
+                if let credit = quota.credit {
+                    if let remaining = credit.remaining {
+                        if let limit = credit.limit {
+                            components.append("剩余 \(Self.statusDetailsNumber(remaining)) / \(Self.statusDetailsNumber(limit)) 积分")
+                        } else {
+                            components.append("剩余 \(Self.statusDetailsNumber(remaining)) 积分")
+                        }
+                    } else if let limit = credit.limit {
+                        components.append("总额 \(Self.statusDetailsNumber(limit)) 积分，剩余未知")
+                    }
+                }
+                if let prepaid = quota.prepaid {
+                    components.append("预付余额 \(Self.statusDetailsNumber(prepaid))")
+                }
+                value = components.isEmpty ? "额度数值未知" : components.joined(separator: " · ")
+            } else {
+                value = "额度数值未知"
+            }
+
+            let issue = accounts.issue(for: account)
+            var status: [String] = []
+            if accounts.isQuotaStale(account)
+                || quota.map({ Date().timeIntervalSince($0.updatedAt) >= 5 * 60 }) == true {
+                status.append("历史读数已过期")
+            }
+            if let quota { status.append("更新于 \(CodexQuotaSnapshot.ageText(quota.updatedAt))") }
+            if let issue {
+                if quota != nil { status.append("旧值保留") }
+                status.append(issue.message)
+            } else if quota == nil && accounts.isLoaded {
+                status.append("可在 AI 额度面板刷新或管理账号")
+            }
+            details.append(.init(title: title, value: value, status: status.isEmpty ? nil : status.joined(separator: " · ")))
+        }
+
+        let openCode = aiToolsPanelModel.openCodeQuota
+        guard aiToolsPanelModel.hasOpenCodeKey || aiToolsPanelModel.openCodeKeyUnavailable else { return details }
+        let openCodeValue: String
+        if let reading = openCode.reading, !reading.windows.isEmpty {
+            openCodeValue = reading.windows.map { window in
+                let percent = Int(min(100, max(0, window.remainingPercent)).rounded())
+                return "\(window.label) 剩余 \(percent)%"
+            }.joined(separator: " · ")
+        } else if aiToolsPanelModel.openCodeKeyUnavailable {
+            openCodeValue = "GoodBar 已保存的密钥不可访问"
+        } else {
+            openCodeValue = openCode.isRefreshing ? "正在读取额度…" : "额度数值未知"
+        }
+        var openCodeStatus: [String] = []
+        if let reading = openCode.reading?.collectedAt {
+            let stale = Date().timeIntervalSince(reading) >= 5 * 60
+            if stale { openCodeStatus.append("历史读数") }
+            else { openCodeStatus.append("更新于 \(CodexQuotaSnapshot.ageText(reading))") }
+        }
+        if let issue = openCode.issue {
+            if openCode.reading != nil { openCodeStatus.append("旧值保留") }
+            openCodeStatus.append(issue.message)
+        } else if aiToolsPanelModel.openCodeKeyUnavailable {
+            openCodeStatus.append("可在 AI 额度面板检查或管理密钥")
+        } else if openCode.reading == nil {
+            openCodeStatus.append("可在 AI 额度面板刷新")
+        }
+        details.append(.init(title: "OpenCode Go · GoodBar 保存的密钥", value: openCodeValue,
+                             status: openCodeStatus.isEmpty ? nil : openCodeStatus.joined(separator: " · ")))
+        return details
+    }
+
+    private static func statusDetailsNumber(_ value: Double) -> String {
+        value.formatted(FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...4)))
+    }
+
     private func installApplicationMenu() {
         let mainMenu = NSMenu()
         let applicationName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "GoodBar"
@@ -2088,6 +2507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settingsItem.target = self
         settingsItem.keyEquivalentModifierMask = [.command]
+        addQuotaMenuItem(to: applicationMenu)
         applicationMenu.addItem(.separator())
         let quitItem = applicationMenu.addItem(
             withTitle: "退出 GoodBar",
@@ -2107,8 +2527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
-    func addPomodoroMenuItems(to menu: NSMenu, enabled: Bool) -> Bool {
-        guard enabled else { return false }
+    func addPomodoroMenuItems(to menu: NSMenu) -> Bool {
         menu.addItem(.separator())
         pomodoroMenuItem = menu.addItem(withTitle: "番茄钟", action: #selector(togglePomodoro), keyEquivalent: "")
         pomodoroMenuItem?.target = self
@@ -2118,6 +2537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortBreakItem.target = self
         let longBreakItem = menu.addItem(withTitle: "开始长休息", action: #selector(startLongBreak), keyEquivalent: "")
         longBreakItem.target = self
+        let durationSettingsItem = menu.addItem(withTitle: "番茄钟时长设置…", action: #selector(showPomodoroDurationSettings), keyEquivalent: "")
+        durationSettingsItem.target = self
         menu.addItem(.separator())
         pomodoroSoundMenuItem = menu.addItem(withTitle: "番茄钟结束声音", action: #selector(togglePomodoroSoundReminder), keyEquivalent: "")
         pomodoroSoundMenuItem?.target = self
@@ -2130,6 +2551,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showMonitorSettings() { windowController.showMonitorSettings() }
 
+    private func addQuotaMenuItem(to menu: NSMenu) {
+        AIToolsMenu.addQuotaItem(to: menu, target: self, action: #selector(showAITools(_:)))
+    }
+
+    @objc private func showAITools(_ sender: NSMenuItem) {
+        guard sender.representedObject as? String == AIToolsMenu.quotaRepresentedObject else { return }
+        aiToolsWindow.present(.quota)
+    }
+
+    private func updateStatusBarQuotaAccountMenu() {
+        guard let submenu = statusBarQuotaAccountMenuItem?.submenu else { return }
+        submenu.removeAllItems()
+        let accounts = aiToolsPanelModel.magpieAccounts
+        guard !accounts.isEmpty else {
+            let waiting = submenu.addItem(withTitle: "读取 Magpie 后可选择", action: nil, keyEquivalent: "")
+            waiting.isEnabled = false
+            return
+        }
+        let selectedKey = aiToolsPanelModel.selectedMagpieAccount?.stableKey
+        for account in accounts {
+            let item = submenu.addItem(withTitle: account.displayName,
+                                       action: #selector(selectStatusBarQuotaAccount(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = account.stableKey
+            item.state = account.stableKey == selectedKey ? .on : .off
+            item.identifier = NSUserInterfaceItemIdentifier("magpie.menu.account.\(account.stableKey)")
+        }
+    }
+
+    @objc private func selectStatusBarQuotaAccount(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return }
+        aiToolsPanelModel.selectMagpieAccount(key)
+    }
+
     @objc private func handleStatusItemAction() {
         guard let button = statusItem?.button else { return }
         if NSApp.currentEvent?.type == .rightMouseUp {
@@ -2139,8 +2594,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showFullStatusMenu() {
-        guard let menu = statusMenu, let button = statusItem?.button else { return }
+    private func showFullStatusMenu(from sourceView: NSView? = nil) {
+        guard let menu = statusMenu,
+              let button = sourceView ?? statusItem?.button else { return }
         statusDetailsPopover?.close()
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             NSMenu.popUpContextMenu(menu, with: event, for: button)
@@ -2214,8 +2670,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController.togglePomodoro()
     }
 
-    @objc private func startPomodoroFromStatusBar() {
-        windowController.startPomodoro()
+    @objc private func handlePomodoroStatusItemAction() {
+        switch PomodoroStatusBarClickAction.resolve(for: NSApp.currentEvent?.type) {
+        case .toggleTimer:
+            windowController.togglePomodoro()
+        case .showFullMenu:
+            showFullStatusMenu(from: pomodoroStatusItem?.button)
+        }
     }
 
     private func startStatusBarVisibilityWatchdog() {
@@ -2237,23 +2698,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func ensureStatusBarItemsVisible() {
-        pomodoroStatusItem?.isVisible = windowController?.usesLegacyPomodoroStatusItem() ?? true
+        let showPomodoro = windowController?.shouldShowPomodoroStatusBarItem() ?? false
+        pomodoroStatusItem?.isVisible = showPomodoro
         statusItem?.isVisible = true
-        pomodoroStatusItem?.button?.isHidden = false
         statusItem?.button?.isHidden = false
-        pomodoroStatusItem?.button?.alphaValue = 1
         statusItem?.button?.alphaValue = 1
-        pomodoroStatusItem?.button?.window?.alphaValue = 1
         statusItem?.button?.window?.alphaValue = 1
-        pomodoroStatusItem?.button?.window?.ignoresMouseEvents = false
         statusItem?.button?.window?.ignoresMouseEvents = false
-        if windowController?.usesLegacyPomodoroStatusItem() == true { pomodoroStatusItem?.button?.window?.orderFrontRegardless() }
+        if showPomodoro {
+            pomodoroStatusItem?.button?.isHidden = false
+            pomodoroStatusItem?.button?.alphaValue = 1
+            pomodoroStatusItem?.button?.window?.alphaValue = 1
+            pomodoroStatusItem?.button?.window?.ignoresMouseEvents = false
+            pomodoroStatusItem?.button?.window?.orderFrontRegardless()
+        }
         statusItem?.button?.window?.orderFrontRegardless()
     }
 
     private func refreshStatusBarLayout() {
-        guard !appUsesTouchBar else { return }
-
         // Toggling visibility makes NSStatusBar ask Control Center for a new
         // slot. This is intentionally only used during recovery, not on every
         // render, so normal updates never flicker.
@@ -2261,7 +2723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.isVisible = false
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.pomodoroStatusItem?.isVisible = true
+            self.pomodoroStatusItem?.isVisible = self.windowController?.shouldShowPomodoroStatusBarItem() ?? false
             self.statusItem?.isVisible = true
             self.ensureStatusBarItemsVisible()
             self.renderMenuControls()
@@ -2272,7 +2734,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatusBarLayoutIfNeeded() {
         let pomodoroFrame = pomodoroStatusItem?.button?.window?.frame
         let summaryFrame = statusItem?.button?.window?.frame
-        let frames = windowController?.usesLegacyPomodoroStatusItem() == true ? [pomodoroFrame, summaryFrame] : [summaryFrame]
+        let frames = windowController?.shouldShowPomodoroStatusBarItem() == true
+            ? [pomodoroFrame, summaryFrame]
+            : [summaryFrame]
         let hasOffscreenItem = frames.contains { frame in
             guard let frame else { return true }
             return frame.maxY <= 0 || frame.maxX <= 1
@@ -2325,6 +2789,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func resetPomodoro() {
         windowController.resetPomodoro()
+    }
+
+    @objc private func showPomodoroDurationSettings() {
+        guard let controller = windowController else { return }
+        let alert = NSAlert()
+        alert.messageText = "番茄钟时长设置"
+        alert.informativeText = "单位：分钟。修改会立即保存，并在下一次开始对应阶段时生效。"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+
+        var focusField: NSTextField?
+        var shortBreakField: NSTextField?
+        var longBreakField: NSTextField?
+
+        func makeRow(_ label: String, current: Int) -> NSTextField {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 6
+            let caption = NSTextField(labelWithString: label)
+            caption.widthAnchor.constraint(equalToConstant: 64).isActive = true
+            let field = NSTextField(string: String(current / 60))
+            field.widthAnchor.constraint(equalToConstant: 64).isActive = true
+            row.addArrangedSubview(caption)
+            row.addArrangedSubview(field)
+            stack.addArrangedSubview(row)
+            return field
+        }
+
+        focusField = makeRow("专注", current: controller.pomodoroFocusDuration())
+        shortBreakField = makeRow("短休息", current: controller.pomodoroShortBreakDuration())
+        longBreakField = makeRow("长休息", current: controller.pomodoroLongBreakDuration())
+
+        alert.accessoryView = stack
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let focusMinutes = Int(focusField?.stringValue ?? "") ?? controller.pomodoroFocusDuration() / 60
+        let shortBreakMinutes = Int(shortBreakField?.stringValue ?? "") ?? controller.pomodoroShortBreakDuration() / 60
+        let longBreakMinutes = Int(longBreakField?.stringValue ?? "") ?? controller.pomodoroLongBreakDuration() / 60
+        controller.setPomodoroDurations(
+            focusMinutes: max(1, focusMinutes),
+            shortBreakMinutes: max(1, shortBreakMinutes),
+            longBreakMinutes: max(1, longBreakMinutes)
+        )
     }
 
     @objc private func startShortBreak() {
@@ -2424,10 +2935,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if let windowController {
             pomodoroStatusItem?.button?.attributedTitle = windowController.pomodoroStatusBarAttributedText()
-            pomodoroStatusItem?.button?.toolTip = "点击开始番茄钟 · \(windowController.pomodoroMenuTitle())"
+            pomodoroStatusItem?.button?.setAccessibilityLabel(windowController.pomodoroMenuTitle())
+            pomodoroStatusItem?.button?.toolTip = "点击开始/暂停/继续番茄钟；右键打开完整菜单 · \(windowController.pomodoroMenuTitle())"
             if let button = statusItem?.button, let fallbackIcon = statusItemSourceIcon {
                 let summary = windowController.statusBarSummaryPresentation(
-                    screenWidth: statusItem?.button?.window?.screen?.frame.width ?? NSScreen.main?.frame.width
+                    screenWidth: statusItem?.button?.window?.screen?.frame.width ?? NSScreen.main?.frame.width,
+                    magpieAccount: aiToolsPanelModel.selectedMagpieAccount
                 )
                 let icon = summary.visibleKeys.contains { $0 == TouchBarPluginKey.gptUsage || $0 == TouchBarPluginKey.gptUsage7d }
                     ? (StatusBarIconCatalog.codexSummaryImage() ?? fallbackIcon)
@@ -2437,11 +2950,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } ?? [:]
                 summary.apply(to: button, icon: icon, inlineIcons: inlineIcons)
                 statusItem.length = summary.itemLength
+                let hint = "GoodBar · 点击查看状态详情 · 右键打开完整菜单"
+                let collapsed = summary.overflowAccessibilityDescriptions
+                button.toolTip = collapsed.isEmpty ? hint : hint + "\n已折叠\n" + collapsed.prefix(8).joined(separator: "\n")
+                let selectedName = aiToolsPanelModel.selectedMagpieAccount?.displayName
+                button.setAccessibilityLabel(selectedName.map { "GoodBar 状态详情，菜单栏额度账号 \($0)" } ?? "GoodBar 状态详情")
             }
-            statusItem?.button?.toolTip = "GoodBar · 点击查看状态详情 · 右键打开完整菜单"
-            statusDetailsPopover?.update(
-                windowController.statusDetailsSnapshot(menuBarMode: !appUsesTouchBar)
-            )
+            updateStatusBarQuotaAccountMenu()
+            statusDetailsPopover?.update(currentStatusDetailsSnapshot())
         } else {
             pomodoroStatusItem?.button?.title = "🍅--"
             pomodoroStatusItem?.button?.toolTip = "点击开始番茄钟"

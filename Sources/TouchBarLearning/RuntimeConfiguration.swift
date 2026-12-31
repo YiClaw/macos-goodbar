@@ -1,9 +1,9 @@
 import Foundation
 import SystemMonitoring
 
-/// 菜单栏摘要宽度档位：auto 按屏幕逻辑宽度选档，其余为手动覆盖。
+/// 菜单栏摘要宽度档位：auto/smart 按屏幕逻辑宽度选档，其余为手动覆盖。
 enum MenuBarWidthMode: String, CaseIterable, Sendable {
-    case auto, compact, standard, full
+    case auto, smart, compact, standard, full
 }
 
 enum GoodBarRuntimeConfiguration {
@@ -75,7 +75,7 @@ enum GoodBarRuntimeConfiguration {
         case .compact: return menuBarCompactPreferredWidth
         case .standard: return menuBarStandardPreferredWidth
         case .full: return nil
-        case .auto:
+        case .auto, .smart:
             guard let screenWidth, screenWidth.isFinite, screenWidth > 0 else { return nil }
             if screenWidth >= menuBarAutoFullScreenWidth { return nil }
             if screenWidth >= menuBarAutoStandardScreenWidth { return menuBarStandardPreferredWidth }

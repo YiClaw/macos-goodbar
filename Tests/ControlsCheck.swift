@@ -141,6 +141,35 @@ import SystemMonitoring
             print(json.dumps({'version':1,'requestID':r['requestID'],'sampledAt':now,'temperatures':values,'fans':[]}),flush=True)
         """
         try Data(python.utf8).write(to:sensor); try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:sensor.path)
+        func fixtureRequestCount() -> Int {
+            ((try? String(contentsOf:requestLog,encoding:.utf8)) ?? "").split(separator:"\n").count
+        }
+        let idleMonitor = SystemMetricsMonitor(sensorExecutable:sensor,cpuTemperatureKeys:CoreTemperature.intelKeys)
+        idleMonitor.start()
+        check(!idleMonitor.hasSamplingTimer,"started monitor without metric demand has no sampling timer")
+        idleMonitor.configure(keys:[MetricID.cpuTemperature.rawValue],cpuTemperatureKey:CoreTemperature.selection)
+        check(idleMonitor.hasSamplingTimer,"configured metric demand resumes sampling timer")
+        let idleSample = await waitUntil("idle fixture sample") { idleMonitor.snapshot.readings[MetricID.cpuTemperature.rawValue]?.value == 92 }
+        check(idleSample != nil,"configured demand samples the injected sensor fixture")
+        NSWorkspace.shared.notificationCenter.post(name:NSWorkspace.willSleepNotification,object:nil)
+        try await Task.sleep(nanoseconds:100_000_000)
+        check(!idleMonitor.hasSamplingTimer,"sleep pauses the sampling timer")
+        let beforeWake = fixtureRequestCount()
+        NSWorkspace.shared.notificationCenter.post(name:NSWorkspace.didWakeNotification,object:nil)
+        let resumedSample = await waitUntil("wake fixture sample") {
+            idleMonitor.hasSamplingTimer && fixtureRequestCount() > beforeWake && idleMonitor.snapshot.readings[MetricID.cpuTemperature.rawValue]?.value == 92
+        }
+        check(resumedSample != nil,"wake promptly resumes demanded fixture sampling")
+        idleMonitor.configure(keys:[],cpuTemperatureKey:CoreTemperature.selection)
+        check(!idleMonitor.hasSamplingTimer,"clearing all metric demand pauses sampling timer")
+        idleMonitor.stop()
+        idleMonitor.performancePage = true
+        check(!idleMonitor.hasSamplingTimer,"demand changes after stop do not revive sampling timer")
+        let directMonitor = SystemMetricsMonitor(sensorExecutable:sensor,cpuTemperatureKeys:CoreTemperature.intelKeys)
+        directMonitor.configure(keys:[MetricID.cpuTemperature.rawValue],cpuTemperatureKey:CoreTemperature.selection)
+        let directSample = await waitUntil("direct configure fixture sample") { directMonitor.snapshot.readings[MetricID.cpuTemperature.rawValue]?.value == 92 }
+        check(directSample != nil && !directMonitor.hasSamplingTimer,"direct configure fixtures still sample once without starting a timer")
+        directMonitor.stop()
         let coreMonitor = SystemMetricsMonitor(sensorExecutable:sensor,cpuTemperatureKeys:CoreTemperature.intelKeys)
         coreMonitor.start()
         coreMonitor.configure(keys:[MetricID.cpuTemperature.rawValue],cpuTemperatureKey:CoreTemperature.selection)

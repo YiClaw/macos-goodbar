@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Security fixes are evaluated for the latest published release. The 0.2.0 / build 2 source package is still in preparation and has no published release yet; the 0.1.0 / build 1 preparation is retained in the changelog.
+Security fixes are evaluated for the latest published release. The current source preview is 0.6.5 / build 24. Security fixes in this release cover active Codex model-check target validation, temporary credential isolation and cleanup, model-ID and catalog metadata validation, and removal of local/private data from the public source branch.
 
 ## Reporting a vulnerability
 
@@ -14,4 +14,4 @@ Include the affected version/commit, macOS version and architecture, impact, and
 
 ## Scope notes
 
-The app uses private macOS Touch Bar and AppleSMC interfaces. The optional fan helper, available only during confirmed native Intel execution, runs with administrator privileges after explicit installation. Reports about unsafe command execution, authorization checks, fan-control recovery, or sensitive-data handling are in scope.
+The app uses private macOS Touch Bar and AppleSMC interfaces. The optional fan helper, available only during confirmed native Intel execution, runs with administrator privileges after explicit installation. Reports about unsafe command execution, authorization checks, credential exposure, target-address validation, cleanup of temporary probe files, fan-control recovery, or sensitive-data handling are in scope.

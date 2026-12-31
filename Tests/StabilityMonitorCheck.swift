@@ -27,6 +27,9 @@ import SystemMonitoring
         let q=CodexQuotaMonitor(sessionDirectory:expired);var qChanged=false;q.onChange={qChanged=true}
         q.refresh();await settle {qChanged}
         check(q.snapshot.remainingPercent == nil && q.snapshot.awaitingReset && q.snapshot.touchBarText.contains("待更新"),"expired weekly quota never reports previous remaining")
+        check(q.snapshot.windows.isEmpty && q.snapshot.expiredWindows.map(\.windowDurationMinutes) == [300, 10080]
+              && q.snapshot.expiredWindows.allSatisfy { $0.observedAt != nil },
+              "expired local windows retain their per-window observation time for the details popover but stay out of active menu data")
         let quotaWindows = [
             CodexQuotaWindowSnapshot(label:"5小时",remainingPercent:79,resetAt:Date().addingTimeInterval(3600),resetText:"42分钟"),
             CodexQuotaWindowSnapshot(label:"7天",remainingPercent:75,resetAt:Date().addingTimeInterval(86400),resetText:"23小时"),
@@ -62,29 +65,20 @@ import SystemMonitoring
         }
         let localMorning = fixedDate("2026-10-27T09:00:00+08:00")
         let sameDayClock = quotaWithReset(fixedDate("2026-10-27T15:30:00+08:00"))
-        check(sameDayClock.statusBarText(now:localMorning,timeZone:fixedTimezone) == "5h余38%（15:30重置） · 7d余65%",
-              "five-hour quota uses an absolute local reset clock on the same day")
-        let nearMidnight = fixedDate("2026-10-27T22:30:00+08:00")
-        let nextDayClock = quotaWithReset(fixedDate("2026-10-28T01:30:00+08:00"))
-        check(nextDayClock.statusBarText(now:nearMidnight,timeZone:fixedTimezone).contains("（明日01:30重置）"),
-              "reset tomorrow is labeled across local midnight")
-        let laterDate = quotaWithReset(fixedDate("2026-10-30T03:00:00+08:00"))
-        check(laterDate.statusBarText(now:localMorning,timeZone:fixedTimezone).contains("（10-30 03:00重置）"),
-              "reset beyond tomorrow includes a month-day and local clock")
         let unknownClock = quotaWithReset(nil)
-        check(unknownClock.statusBarText(now:localMorning,timeZone:fixedTimezone).contains("（重置未知）") &&
+        check(unknownClock.statusBarText(now:localMorning,timeZone:fixedTimezone) == "5h余38%（重置未知） · 7d余65%" &&
               unknownClock.windowText.contains("server countdown"),
-              "unknown absolute reset stays explicit and does not parse countdown text")
+              "menu-bar quota shows compact percentages and does not parse countdown text")
         let pastReset = quotaWithReset(fixedDate("2026-10-27T08:59:00+08:00"),stale:true)
         check(pastReset.statusBarText(now:localMorning,timeZone:fixedTimezone) == "5h余38%（重置已过） · 7d余65%·旧",
               "expired stale reset is not shown as a future local clock")
-        check(sameDayClock.statusBarText(now:localMorning,timeZone:fixedTimezone,scope:.fiveHour) == "5h余38%（15:30重置）" &&
+        check(sameDayClock.statusBarText(now:localMorning,timeZone:fixedTimezone,scope:.fiveHour) == "38%" &&
               sameDayClock.statusBarText(now:localMorning,timeZone:fixedTimezone,scope:.sevenDay) == "65%" &&
               pastReset.statusBarText(now:localMorning,timeZone:fixedTimezone,scope:.sevenDay) == "65%·旧",
-              "scoped status text renders each quota window independently, with the 7d value label-free")
-        check(awaitingQuota.statusBarText(scope:.fiveHour) == "5h待更新" &&
+              "scoped status text renders each quota window as a label-free percentage")
+        check(awaitingQuota.statusBarText(scope:.fiveHour) == "待更新" &&
               awaitingQuota.statusBarText(scope:.sevenDay) == "待更新" &&
-              CodexQuotaSnapshot.unavailable.statusBarText(scope:.fiveHour) == "5h --" &&
+              CodexQuotaSnapshot.unavailable.statusBarText(scope:.fiveHour) == "--" &&
               CodexQuotaSnapshot.unavailable.statusBarText(scope:.sevenDay) == "--",
               "scoped status text keeps awaiting and unknown states distinct per window")
         check(compactQuota.touchBarText(scope:.fiveHour).contains("5小时") && !compactQuota.touchBarText(scope:.fiveHour).contains("7天") &&

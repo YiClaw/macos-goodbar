@@ -99,6 +99,8 @@ final class ScriptPluginRuntime: NSObject {
 
     private var timer: Timer?
     private var runningProcess: BoundedProcess?
+    fileprivate private(set) var isActive = false
+    private var executionGeneration = 0
 
     init(definition: TouchBarScriptPluginDefinition) {
         self.definition = definition
@@ -107,8 +109,10 @@ final class ScriptPluginRuntime: NSObject {
         super.init()
     }
 
-    func start() {
-        guard definition.isEnabled else { return }
+    fileprivate func start() {
+        guard definition.isEnabled, !isActive else { return }
+        isActive = true
+        executionGeneration += 1
         refresh()
 
         timer?.invalidate()
@@ -124,15 +128,17 @@ final class ScriptPluginRuntime: NSObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func stop() {
+    fileprivate func stop() {
+        isActive = false
+        executionGeneration += 1
         timer?.invalidate()
         timer = nil
         runningProcess?.cancel()
         runningProcess = nil
     }
 
-    func refresh() {
-        guard definition.isEnabled else { return }
+    fileprivate func refresh() {
+        guard definition.isEnabled, isActive else { return }
         execute(
             scriptPath: definition.script,
             updatesDisplay: true,
@@ -141,7 +147,7 @@ final class ScriptPluginRuntime: NSObject {
     }
 
     @objc func handleTouchBarAction() {
-        guard definition.isEnabled else { return }
+        guard definition.isEnabled, isActive else { return }
         guard let actionScript = definition.actionScript,
               !actionScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
@@ -165,7 +171,7 @@ final class ScriptPluginRuntime: NSObject {
         updatesDisplay: Bool,
         refreshAfterSuccess: Bool
     ) {
-        guard runningProcess == nil else { return }
+        guard definition.isEnabled, isActive, runningProcess == nil else { return }
 
         let expandedPath = Self.expandedPath(scriptPath)
         if let validationError = Self.scriptValidationError(at: expandedPath) {
@@ -178,11 +184,16 @@ final class ScriptPluginRuntime: NSObject {
         }
 
         let process = BoundedProcess()
+        let generation = executionGeneration
         runningProcess = process
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = process.run(executable: "/bin/zsh", arguments: ["-f", expandedPath], timeout: 5, stdoutLimit: 16*1024, stderrLimit: 4096)
             DispatchQueue.main.async {
-                guard let self, self.runningProcess === process else { return }
+                guard let self,
+                      self.isActive,
+                      self.executionGeneration == generation,
+                      self.runningProcess === process
+                else { return }
                 self.runningProcess = nil
                 guard result.succeeded else {
                     self.displayText = "⚠ \(self.definition.name)"; self.onChange?()
@@ -258,6 +269,8 @@ final class TouchBarPluginManager {
 
     private var runtimesByKey: [String: ScriptPluginRuntime] = [:]
     private var started = false
+    private var touchBarEnabled = true
+    private var activeScriptKeys = Set<String>()
     private var loadedData: Data?
 
     init(configurationURL: URL? = nil) {
@@ -279,6 +292,12 @@ final class TouchBarPluginManager {
         normalizedKeys(configuration.order).filter { key in !configuration.scripts.contains { $0.key == key && !$0.isEnabled } }
     }
 
+    /// The keys whose providers should be active for the current hardware mode.
+    /// Menu order comes first; Touch Bar order follows without changing either saved selection.
+    func activeKeys(touchBarEnabled: Bool) -> [String] {
+        DisplayLayout.unique(menuKeys + (touchBarEnabled ? visibleKeys : []))
+    }
+
     var allKeys: [String] {
         normalizedKeys(
             TouchBarPluginKey.allBuiltIns + configuration.scripts.map(\.key)
@@ -289,14 +308,18 @@ final class TouchBarPluginManager {
         configuration.scripts.compactMap { runtimesByKey[$0.key] }
     }
 
-    func start() {
+    func start(touchBarEnabled: Bool = true) {
         started = true
-        scriptRuntimes.forEach { $0.start() }
+        self.touchBarEnabled = touchBarEnabled
+        syncActiveScripts()
     }
 
     func stop() {
         started = false
-        runtimesByKey.values.forEach { $0.stop() }
+        for key in activeScriptKeys {
+            runtimesByKey[key]?.stop()
+        }
+        activeScriptKeys.removeAll()
     }
 
     @discardableResult
@@ -387,22 +410,8 @@ final class TouchBarPluginManager {
             )
             try validate(decoded)
 
-            runtimesByKey.values.forEach { $0.stop() }
-            configuration = decoded; loadedData = data
-            runtimesByKey = Dictionary(
-                uniqueKeysWithValues: decoded.scripts.map { definition in
-                    let runtime = ScriptPluginRuntime(definition: definition)
-                    runtime.onChange = { [weak self] in
-                        self?.onChange?()
-                    }
-                    return (definition.key, runtime)
-                }
-            )
+            applyConfiguration(decoded, data: data)
             lastError = nil
-
-            if started {
-                scriptRuntimes.forEach { $0.start() }
-            }
             pluginLogger.notice(
                 "Loaded \(decoded.scripts.count) script plugins"
             )
@@ -428,7 +437,11 @@ final class TouchBarPluginManager {
         let rawValue = identifier.rawValue
         guard rawValue.hasPrefix(Self.scriptIdentifierPrefix) else { return nil }
         let id = String(rawValue.dropFirst(Self.scriptIdentifierPrefix.count))
-        return runtimesByKey["script.\(id)"]
+        let key = "script.\(id)"
+        // Touch Bar items can be resolved while App is still installing its first bar.
+        // Execution remains gated by the runtime's active state.
+        guard activeKeys(touchBarEnabled: true).contains(key) else { return nil }
+        return runtimesByKey[key]
     }
 
     func identifier(for key: String) -> NSTouchBarItem.Identifier? {
@@ -461,9 +474,16 @@ final class TouchBarPluginManager {
         var object = try JSONSerialization.jsonObject(with: original) as? [String: Any] ?? [:]
         let known = Set(allKeys)
         let unknown = configuration.order.filter { !known.contains($0) }
+        let savedMenuOrder = configuration.menuOrder ?? [TouchBarPluginKey.gptUsage, TouchBarPluginKey.todayTokens, TouchBarPluginKey.pomodoro]
         object["version"] = 2
-        object["order"] = DisplayLayout.unique(order + unknown)
-        object["menuOrder"] = DisplayLayout.unique(menuOrder)
+        object["order"] = preservingDisabledSelections(
+            DisplayLayout.unique(order + unknown),
+            previous: configuration.order
+        )
+        object["menuOrder"] = preservingDisabledSelections(
+            menuOrder,
+            previous: savedMenuOrder
+        )
         object["catalogOrder"] = DisplayLayout.unique(catalogOrder + (configuration.catalogOrder ?? []).filter { !known.contains($0) })
         object["cpuTemperatureKey"] = cpuTemperatureKey
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -476,7 +496,9 @@ final class TouchBarPluginManager {
         }
         try data.write(to: configurationURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configurationURL.path)
-        configuration = decoded; loadedData = data; lastError = nil; onChange?()
+        configuration = decoded; loadedData = data; lastError = nil
+        syncActiveScripts()
+        onChange?()
     }
 
     func configurationData() throws -> Data { try Data(contentsOf: configurationURL) }
@@ -595,24 +617,67 @@ final class TouchBarPluginManager {
         if !FileManager.default.fileExists(atPath:backup.path) { try original.write(to:backup,options:.atomic); try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:backup.path) }
         try data.write(to:configurationURL,options:.atomic)
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:configurationURL.path)
-        if try JSONEncoder().encode(configuration.scripts) == JSONEncoder().encode(decoded.scripts) {
-            configuration = decoded; loadedData = data; lastError = nil; onChange?(); return
-        }
-        // The same validated bytes are installed in memory, without a second disk read.
-        runtimesByKey.values.forEach { $0.stop() }
-        configuration = decoded; loadedData = data
-        runtimesByKey = Dictionary(uniqueKeysWithValues:decoded.scripts.map { definition in
-            let runtime = ScriptPluginRuntime(definition:definition)
-            runtime.onChange = { [weak self] in self?.onChange?() }
-            return (definition.key,runtime)
-        })
+        // Reuse unchanged runtimes and only start/stop scripts selected by the effective layout.
+        applyConfiguration(decoded, data: data)
         lastError = nil
-        if started { scriptRuntimes.forEach { $0.start() } }
         onChange?()
     }
 
     func refreshScripts() {
-        scriptRuntimes.forEach { $0.refresh() }
+        guard started else { return }
+        let keys = Set(activeKeys(touchBarEnabled: touchBarEnabled))
+        for definition in configuration.scripts where keys.contains(definition.key) && definition.isEnabled {
+            runtimesByKey[definition.key]?.refresh()
+        }
+    }
+
+    private func applyConfiguration(_ decoded: TouchBarPluginConfiguration, data: Data) {
+        let definitionsByKey = Dictionary(uniqueKeysWithValues: decoded.scripts.map { ($0.key, $0) })
+        var nextRuntimes: [String: ScriptPluginRuntime] = [:]
+
+        for (key, runtime) in runtimesByKey {
+            if definitionsByKey[key] == runtime.definition {
+                nextRuntimes[key] = runtime
+            } else {
+                runtime.stop()
+                activeScriptKeys.remove(key)
+            }
+        }
+
+        for definition in decoded.scripts where nextRuntimes[definition.key] == nil {
+            let runtime = ScriptPluginRuntime(definition: definition)
+            runtime.onChange = { [weak self] in self?.onChange?() }
+            nextRuntimes[definition.key] = runtime
+        }
+
+        configuration = decoded
+        loadedData = data
+        runtimesByKey = nextRuntimes
+        syncActiveScripts()
+    }
+
+    private func syncActiveScripts() {
+        let effectiveKeys = started ? Set(activeKeys(touchBarEnabled: touchBarEnabled)) : []
+        let desiredScriptKeys = Set(configuration.scripts.compactMap { definition in
+            effectiveKeys.contains(definition.key) && definition.isEnabled ? definition.key : nil
+        })
+
+        for key in self.activeScriptKeys.subtracting(desiredScriptKeys) {
+            runtimesByKey[key]?.stop()
+        }
+        for key in desiredScriptKeys.subtracting(self.activeScriptKeys) {
+            runtimesByKey[key]?.start()
+        }
+        self.activeScriptKeys = desiredScriptKeys
+    }
+
+    private func preservingDisabledSelections(_ requested: [String], previous: [String]) -> [String] {
+        let disabledKeys = Set(configuration.scripts.filter { !$0.isEnabled }.map(\.key))
+        var result = DisplayLayout.unique(requested)
+        for (index, key) in previous.enumerated() where disabledKeys.contains(key) && !result.contains(key) {
+            result.insert(key, at: min(index, result.count))
+        }
+        return result
     }
 
     private func ensureConfigurationFile() throws {

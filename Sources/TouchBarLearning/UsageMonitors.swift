@@ -116,6 +116,8 @@ struct CodexQuotaWindowSnapshot: Equatable {
     let remainingPercent: Int
     let resetAt: Date?
     let resetText: String
+    var windowDurationMinutes: Int? = nil
+    var observedAt: Date? = nil
 }
 
 struct CodexQuotaSnapshot: Equatable {
@@ -128,6 +130,11 @@ struct CodexQuotaSnapshot: Equatable {
     let updatedAgeText: String?
     let isStale: Bool
     var awaitingReset = false
+    /// Recently observed windows whose reset time has passed. These stay out
+    /// of menu-bar percentages but let the details popover explain the expiry.
+    var expiredWindows: [CodexQuotaWindowSnapshot] = []
+    /// Legacy rollout snapshots do not carry a verified account scope.
+    var accountID: String? = nil
 
     /// 额度窗口的显示范围：菜单栏摘要把 5h 与 7d 拆成独立项后按窗口取值。
     enum WindowScope {
@@ -199,20 +206,23 @@ struct CodexQuotaSnapshot: Equatable {
 
     func statusBarText(now: Date, timeZone: TimeZone, scope: WindowScope = .combined) -> String {
         let selected = selectedScopes(scope)
-        // The standalone 7d item drops its "7d余" label in the menu bar: the
-        // value is just the remaining percentage beside the Codex icon.
+        // Standalone 5h/7d items show only the remaining percentage in the
+        // menu bar, matching the compact 7d form; the reset clock stays in the
+        // combined summary, the details panel and the Touch Bar text.
         let compactSevenDay = scope == .sevenDay
+        let compactStandalone = scope != .combined
         if windows.isEmpty {
             return selected.map { pair in
-                if compactSevenDay { return awaitingReset ? "待更新" : "--" }
+                if compactStandalone { return awaitingReset ? "待更新" : "--" }
                 return awaitingReset ? "\(pair.short)待更新" : "\(pair.short) --"
             }.joined(separator: " · ")
         }
         let values = selected.map { pair in
             guard let window = windows.first(where: { $0.label == pair.label }) else {
-                if compactSevenDay { return "--" }
+                if compactStandalone { return "--" }
                 return pair.scope == .fiveHour ? "5h --（重置未知）" : "7d --"
             }
+            if compactStandalone { return "\(window.remainingPercent)%" }
             let reset = pair.scope == .fiveHour
                 ? "（\(Self.localResetText(window.resetAt, now: now, timeZone: timeZone))）"
                 : ""
@@ -397,7 +407,9 @@ final class CodexQuotaMonitor: NSObject {
                 label: minutes == 300 ? "5小时" : "7天",
                 remainingPercent: window.remaining,
                 resetAt: window.resetAt,
-                resetText: formatResetCountdown(window.resetAt) ?? ""
+                resetText: formatResetCountdown(window.resetAt) ?? "",
+                windowDurationMinutes: minutes,
+                observedAt: window.updatedAt ?? window.timestamp
             )
         }
         let preferred = windows.first(where: { $0.label == "7天" }) ?? windows[0]
@@ -426,9 +438,20 @@ final class CodexQuotaMonitor: NSObject {
     ) -> CodexQuotaSnapshot {
         guard !snapshot.windows.isEmpty else { return snapshot }
         let now = Date()
+        let newlyExpired = snapshot.windows.filter { $0.resetAt.map { $0 <= now } == true }
         let activeWindows = snapshot.windows.filter { $0.resetAt.map { $0 > now } ?? true }.map { window in
             CodexQuotaWindowSnapshot(label: window.label, remainingPercent: window.remainingPercent,
-                                     resetAt: window.resetAt, resetText: formatResetCountdown(window.resetAt) ?? "")
+                                     resetAt: window.resetAt, resetText: formatResetCountdown(window.resetAt) ?? "",
+                                     windowDurationMinutes: window.windowDurationMinutes,
+                                     observedAt: window.observedAt)
+        }
+        var expiredByDuration = Dictionary(uniqueKeysWithValues: snapshot.expiredWindows.compactMap { window in
+            window.windowDurationMinutes.map { ($0, window) }
+        })
+        for window in newlyExpired {
+            if let duration = window.windowDurationMinutes {
+                expiredByDuration[duration] = window
+            }
         }
         let updatedAgeText = snapshot.updatedAt.map {
             CodexQuotaSnapshot.ageText($0, now: now)
@@ -446,7 +469,8 @@ final class CodexQuotaMonitor: NSObject {
             updatedAt: snapshot.updatedAt,
             updatedAgeText: updatedAgeText,
             isStale: isStale,
-            awaitingReset: activeWindows.isEmpty
+            awaitingReset: activeWindows.isEmpty,
+            expiredWindows: supportedWindowMinutes.compactMap { expiredByDuration[$0] }
         )
     }
 
@@ -542,9 +566,9 @@ final class CodexQuotaMonitor: NSObject {
         return ISO8601DateFormatter().date(from: timestamp)
     }
 
-    nonisolated private static func formatResetCountdown(_ date: Date?) -> String? {
+    nonisolated static func formatResetCountdown(_ date: Date?, now: Date = Date()) -> String? {
         guard let date else { return nil }
-        let totalMinutes = max(0, Int(ceil(date.timeIntervalSinceNow / 60)))
+        let totalMinutes = max(0, Int(ceil(date.timeIntervalSince(now) / 60)))
         let days = totalMinutes / 1440
         let hours = (totalMinutes % 1440) / 60
         let minutes = totalMinutes % 60

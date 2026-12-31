@@ -27,16 +27,29 @@ struct StatusBarSummaryPresentation {
     private static let iconSize: CGFloat = 16
     private static let iconOriginX: CGFloat = 6
 
+    static func pairedCodexQuotaKeys(_ keys: [String]) -> [String] {
+        let codexKeys = [TouchBarPluginKey.gptUsage, TouchBarPluginKey.gptUsage7d]
+        guard let firstIndex = keys.firstIndex(where: { codexKeys.contains($0) }) else { return keys }
+        var result = keys.filter { !codexKeys.contains($0) }
+        result.insert(TouchBarPluginKey.gptUsage, at: min(firstIndex, result.count))
+        return result
+    }
+
     let visibleKeys: [String]
     let overflowKeys: [String]
+    let overflowAccessibilityDescriptions: [String]
     let attributedTitle: NSAttributedString
     let itemLength: CGFloat
 
     static func make(
         keys: [String],
         maximumItemWidth requestedMaximum: CGFloat? = nil,
+        smart: Bool = false,
         textForKey: (String) -> String
     ) -> StatusBarSummaryPresentation {
+        if smart {
+            return makeSmartSummary(keys: keys, maximumItemWidth: requestedMaximum, textForKey: textForKey)
+        }
         let orderedKeys = DisplayLayout.unique(keys)
         let font = NSFont.monospacedDigitSystemFont(ofSize: summaryFontSize, weight: .medium)
         let attributes: [NSAttributedString.Key: Any] = [
@@ -58,6 +71,7 @@ struct StatusBarSummaryPresentation {
             return StatusBarSummaryPresentation(
                 visibleKeys: [],
                 overflowKeys: [],
+                overflowAccessibilityDescriptions: [],
                 attributedTitle: NSAttributedString(string: "", attributes: attributes),
                 itemLength: minimumItemWidth
             )
@@ -170,7 +184,105 @@ struct StatusBarSummaryPresentation {
         return StatusBarSummaryPresentation(
             visibleKeys: visibleKeys,
             overflowKeys: overflowKeys,
+            overflowAccessibilityDescriptions: [],
             attributedTitle: NSAttributedString(string: title, attributes: attributes),
+            itemLength: itemLength
+        )
+    }
+
+    /// Smart summaries keep values intact, reserve room for quota entries first,
+    /// then fill remaining space in the user's order with other complete items.
+    private static func makeSmartSummary(
+        keys: [String],
+        maximumItemWidth requestedMaximum: CGFloat?,
+        textForKey: (String) -> String
+    ) -> StatusBarSummaryPresentation {
+        let orderedKeys = DisplayLayout.unique(keys)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: summaryFontSize, weight: .medium)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ]
+        let tokenSet = Set(inlineIconTokens.values)
+        let widthOf: (String) -> CGFloat = { value in
+            let iconCount = value.reduce(0) { $0 + (tokenSet.contains($1) ? 1 : 0) }
+            let plain = iconCount == 0 ? value : String(value.filter { !tokenSet.contains($0) })
+            return (plain as NSString).size(withAttributes: [.font: font]).width
+                + CGFloat(iconCount) * (inlineIconSize + inlineIconGap)
+        }
+
+        guard !orderedKeys.isEmpty else {
+            return StatusBarSummaryPresentation(
+                visibleKeys: [],
+                overflowKeys: [],
+                overflowAccessibilityDescriptions: [],
+                attributedTitle: NSAttributedString(string: "", attributes: attributes),
+                itemLength: iconAndInsetsWidth
+            )
+        }
+
+        let rawValues = Dictionary(uniqueKeysWithValues: orderedKeys.map { key in
+            let value = textForKey(key)
+            let text = value.isEmpty ? "—" : value
+            return (key, inlineIconTokens[key].map { String($0) + text } ?? text)
+        })
+        let requested = requestedMaximum ?? preferredItemWidth
+        let finiteRequested = requested.isFinite ? requested : preferredItemWidth
+        let widthLimit = min(maximumItemWidth, max(iconAndInsetsWidth, finiteRequested))
+        let titleBudget = max(0, widthLimit - iconAndInsetsWidth)
+        let separatorWidth = widthOf(separator)
+        let markerWidth = widthOf(overflowMarker)
+        let ellipsisWidth = widthOf(ellipsis)
+        let overflowIndicator = markerWidth <= titleBudget ? overflowMarker
+            : (ellipsisWidth <= titleBudget ? ellipsis : "")
+
+        func title(for selected: Set<String>) -> String {
+            let values = orderedKeys.compactMap { selected.contains($0) ? rawValues[$0] : nil }
+            var result = values.joined(separator: separator)
+            if selected.count < orderedKeys.count, !overflowIndicator.isEmpty {
+                if !result.isEmpty { result += separator }
+                result += overflowIndicator
+            }
+            return result
+        }
+
+        func fits(_ selected: Set<String>) -> Bool {
+            widthOf(title(for: selected)) <= titleBudget
+        }
+
+        let allKeys = Set(orderedKeys)
+        var selected: Set<String>
+        if fits(allKeys) {
+            // The final value may be narrower than the overflow marker. Test
+            // the complete title first so a marker reserved during greedy
+            // selection cannot hide content that fits without the marker.
+            selected = allKeys
+        } else {
+            selected = []
+            let priorityOrder = orderedKeys.filter { quotaKeys.contains($0) }
+                + orderedKeys.filter { !quotaKeys.contains($0) }
+            for key in priorityOrder {
+                let candidate = selected.union([key])
+                if fits(candidate) { selected = candidate }
+            }
+        }
+
+        let visibleKeys = orderedKeys.filter { selected.contains($0) }
+        let overflowKeys = orderedKeys.filter { !selected.contains($0) }
+        let renderedTitle = title(for: selected)
+        let overflowDescriptions = overflowKeys.map { key in
+            let spokenValue = (rawValues[key] ?? "—")
+                .replacingOccurrences(of: String(devinIconToken), with: "Devin ")
+            return "\(key)：\(spokenValue)"
+        }
+        let renderedWidth = ceil(widthOf(renderedTitle))
+        let itemLength = min(widthLimit, max(iconAndInsetsWidth, iconAndInsetsWidth + renderedWidth))
+
+        return StatusBarSummaryPresentation(
+            visibleKeys: visibleKeys,
+            overflowKeys: overflowKeys,
+            overflowAccessibilityDescriptions: overflowDescriptions,
+            attributedTitle: NSAttributedString(string: renderedTitle, attributes: attributes),
             itemLength: itemLength
         )
     }
@@ -205,7 +317,10 @@ struct StatusBarSummaryPresentation {
 
     /// The visible title with icon placeholders spelled out for VoiceOver.
     var accessibilityText: String {
-        attributedTitle.string.replacingOccurrences(of: String(Self.devinIconToken), with: "Devin ")
+        let visibleText = attributedTitle.string.replacingOccurrences(of: String(Self.devinIconToken), with: "Devin ")
+        guard !overflowAccessibilityDescriptions.isEmpty else { return visibleText }
+        let collapsed = overflowAccessibilityDescriptions.joined(separator: "；")
+        return visibleText + "。已折叠内容：" + collapsed
     }
 
     private func rasterizedImage(

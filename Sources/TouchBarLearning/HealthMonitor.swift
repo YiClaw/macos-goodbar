@@ -266,20 +266,14 @@ final class HealthMonitor: NSObject {
                 : "菜单栏模式运行中，但有状态数据过期"
         } else {
             status = "healthy"
-            if !probe.touchBarEnabled {
-                let quota = probe.quotaRemainingPercent.map(String.init) ?? "--"
-                message = "菜单栏模式 · Touch Bar 已禁用 · ChatGPT \(probe.codexStatus) · 额度 \(quota)%"
-                return makeSnapshot(
-                    from: probe,
-                    status: status,
-                    message: message
-                )
-            }
-            let displayState = probe.globalTouchBarEnabled
-                ? "实验全局模式已呈现"
-                : "前台 AppKit 模式"
-            let quota = probe.quotaRemainingPercent.map(String.init) ?? "--"
-            message = "Touch Bar 已就绪 · \(displayState) · 布局 \(probe.touchBarLayoutMode) \(probe.touchBarVisibleItemCount)/\(probe.touchBarResolvedItemCount) · ChatGPT \(probe.codexStatus) · 额度 \(quota)%"
+            let displayState = probe.globalTouchBarEnabled ? "实验全局模式已呈现" : "前台 AppKit 模式"
+            let layout = probe.touchBarEnabled
+                ? "Touch Bar 已就绪 · \(displayState) · 布局 \(probe.touchBarLayoutMode) \(probe.touchBarVisibleItemCount)/\(probe.touchBarResolvedItemCount)"
+                : "菜单栏模式 · Touch Bar 已禁用"
+            var parts = [layout]
+            if probe.codexStatus != "off" { parts.append("ChatGPT \(probe.codexStatus)") }
+            if let remaining = probe.quotaRemainingPercent { parts.append("额度 \(remaining)%") }
+            message = parts.joined(separator: " · ")
         }
 
         return makeSnapshot(

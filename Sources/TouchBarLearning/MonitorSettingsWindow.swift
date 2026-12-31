@@ -36,9 +36,11 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
     private var expectedConfiguration = Data()
     private let didSave: () -> Void
     private let deviceCapabilities: GoodBarDeviceCapabilities
+    private let touchBarEnabledAtLaunch: Bool
     private let touchBarModeChoice = NSPopUpButton()
     private let deviceSummary = NSTextField(wrappingLabelWithString: "")
     private let table = NSTableView()
+    private let displayFilter = NSSearchField()
     private let message = NSTextField(wrappingLabelWithString: "勾选显示位置，拖动行调整顺序；修改后点保存。")
     private let dashboard = PerformanceDashboard(frame: .zero)
     var statusText: (() -> String)?
@@ -65,11 +67,20 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
     private var rows: [String] = []
     private var bar = Set<String>(), menuSelection = Set<String>()
     private var hasPendingDisplayEdits = false
+    private var displayedRows: [String] {
+        let query = displayFilter.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return rows }
+        return rows.filter { key in
+            let searchable = [name(for: key), key, displayStatus(for: key)].joined(separator: " ")
+            return searchable.localizedCaseInsensitiveContains(query)
+        }
+    }
     private static let dragType = NSPasteboard.PasteboardType("io.github.yihuirui.goodbar.display-row")
     init(manager: TouchBarPluginManager, monitor: SystemMetricsMonitor, preview: @escaping (String) -> String, didSave: @escaping () -> Void,
          capabilities: GoodBarDeviceCapabilities = .current, touchBarMode: GoodBarMode = .auto) {
         self.manager = manager; self.monitor = monitor; self.preview = preview; self.didSave = didSave
         self.deviceCapabilities = capabilities; self.selectedTouchBarMode = touchBarMode
+        self.touchBarEnabledAtLaunch = capabilities.resolveTouchBarMode(touchBarMode).enabled
         let window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 880,height: 650), styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
         window.title = "GoodBar 设置"; window.isReleasedWhenClosed = false; window.minSize = NSSize(width: 820,height: 620)
         super.init(window: window); window.delegate = self
@@ -111,7 +122,7 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
             touchBarModeChoice.lastItem?.representedObject = mode.rawValue
         }
         touchBarModeChoice.target = self; touchBarModeChoice.action = #selector(changeTouchBarMode)
-        for (mode, title) in [(MenuBarWidthMode.auto, "自动"), (.compact, "紧凑"), (.standard, "标准"), (.full, "完整")] {
+        for (mode, title) in [(MenuBarWidthMode.auto, "自动"), (.smart, "智能"), (.compact, "紧凑"), (.standard, "标准"), (.full, "完整")] {
             menuBarWidthChoice.addItem(withTitle: title)
             menuBarWidthChoice.lastItem?.representedObject = mode.rawValue
         }
@@ -142,14 +153,25 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
         touchBarModeChoice.widthAnchor.constraint(equalToConstant:140).isActive = true
         menuBarWidthChoice.widthAnchor.constraint(equalTo:touchBarModeChoice.widthAnchor).isActive = true
         display.addArrangedSubview(form)
-        let description = caption("勾选要显示的位置；拖动行或用上移／下移调整顺序。菜单栏空间不足时按顺序收进“···”。")
+        let description = caption("勾选位置管理显示；番茄钟由独立菜单栏按钮显示。脚本停用时位置保留但不生效，请到“插件”页启用。")
         description.font = .systemFont(ofSize: 12); description.preferredMaxLayoutWidth = 740
         display.addArrangedSubview(description); display.setCustomSpacing(8,after:description)
-        for (id,title,width,minimum) in [("name","项目",150.0,110.0),("bar","Touch Bar",84.0,70.0),("menu","菜单栏摘要",92.0,80.0),("preview","当前值",220.0,100.0)] {
+        let filterRow = NSStackView(); filterRow.spacing = 8; filterRow.alignment = .centerY
+        filterRow.addArrangedSubview(NSTextField(labelWithString: "筛选"))
+        displayFilter.placeholderString = "名称、位置或状态"
+        displayFilter.identifier = NSUserInterfaceItemIdentifier("display-filter")
+        displayFilter.target = self; displayFilter.action = #selector(filterDisplayRows)
+        displayFilter.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        displayFilter.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+        filterRow.addArrangedSubview(displayFilter)
+        display.addArrangedSubview(filterRow)
+        filterRow.widthAnchor.constraint(equalTo: display.widthAnchor).isActive = true
+        for (id,title,width,minimum) in [("name","项目",150.0,110.0),("bar","Touch Bar",84.0,70.0),("menu","菜单栏",92.0,80.0),("status","当前生效",170.0,130.0),("preview","当前值",220.0,100.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id)); column.title = title; column.width = width; column.minWidth = minimum
             column.resizingMask = id == "preview" ? [.autoresizingMask,.userResizingMask] : .userResizingMask
             table.addTableColumn(column)
         }
+        table.identifier = NSUserInterfaceItemIdentifier("display-table")
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.dataSource = self; table.delegate = self; table.rowHeight = 30; table.usesAlternatingRowBackgroundColors = true
         table.registerForDraggedTypes([Self.dragType]); table.setDraggingSourceOperationMask(.move, forLocal: true)
@@ -247,12 +269,17 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
     private func loadDisplayConfiguration() {
         expectedConfiguration = (try? manager.configurationData()) ?? Data()
         hasPendingDisplayEdits = false
-        rows = manager.catalogKeys; bar = Set(manager.visibleKeys); menuSelection = Set(manager.menuKeys)
+        rows = manager.catalogKeys
+        // Keep saved placement for disabled scripts visible and editable. Their
+        // effective state is reported separately and enablement stays on Plugins.
+        bar = Set(manager.configuration.order)
+        menuSelection = Set(manager.configuration.menuOrder ?? [TouchBarPluginKey.gptUsage,TouchBarPluginKey.todayTokens,TouchBarPluginKey.pomodoro])
         if let index = sensorChoice.itemArray.firstIndex(where: { $0.representedObject as? String == manager.selectedCPUTemperatureKey }) { sensorChoice.selectItem(at:index) }
-        message.stringValue = "勾选显示位置，拖动行调整顺序；修改后点保存。"
+        message.stringValue = "勾选位置、筛选项目；拖动行或用上移／下移调整顺序，修改后点保存。"
         table.tableColumns.first(where: { $0.identifier.rawValue == "bar" })?.isHidden = !deviceCapabilities.touchBarSupported
         table.reloadData()
     }
+    @objc private func filterDisplayRows() { table.reloadData() }
     @objc private func changeMenuBarWidthMode() {
         guard let raw = menuBarWidthChoice.selectedItem?.representedObject as? String,
               let mode = MenuBarWidthMode(rawValue: raw) else { return }
@@ -280,24 +307,58 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
               let mode = GoodBarMode(rawValue: raw) else { return }
         selectedTouchBarMode = mode
         touchBarModeChanged?(mode)
+        table.reloadData()
         let resolution = deviceCapabilities.resolveTouchBarMode(mode)
         deviceSummary.stringValue = "机型：\(deviceCapabilities.modelIdentifier ?? "unknown") · 架构：\(deviceCapabilities.architectureDescription) · \(resolution.reason) · 重启 GoodBar 后生效"
         message.stringValue = "Touch Bar 模式已保存；重启 GoodBar 后生效"
     }
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { displayedRows.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard rows.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
-        let key = rows[row]
+        let visibleRows = displayedRows
+        guard visibleRows.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
+        let key = visibleRows[row]
         if column == "bar" || column == "menu" {
             let button = NSButton(checkboxWithTitle:"",target:self,action:#selector(toggle))
             button.identifier = NSUserInterfaceItemIdentifier(column + "|" + key)
             button.state = (column == "bar" ? bar : menuSelection).contains(key) ? .on : .off
+            let disabledScript = manager.configuration.scripts.first { $0.key == key && !$0.isEnabled } != nil
+            button.isEnabled = !disabledScript
+            if disabledScript { button.toolTip = "脚本已停用；请到“插件”页启用后调整显示位置。" }
             button.imagePosition = .imageOnly
             return button
         }
-        let label = VerticallyCenteredLabel(labelWithString: column == "name" ? name(for:key) : preview(key))
+        let text = switch column {
+        case "name": name(for:key)
+        case "status": displayStatus(for:key)
+        case "preview": preview(key)
+        default: ""
+        }
+        let label = VerticallyCenteredLabel(labelWithString:text)
         label.lineBreakMode = .byTruncatingTail; if column == "preview" { label.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular) }
         return label
+    }
+    private func displayStatus(for key:String) -> String {
+        if let script = manager.configuration.scripts.first(where: { $0.key == key }), !script.isEnabled {
+            return "脚本停用 · 插件页管理"
+        }
+        var active: [String] = []
+        var inactive: [String] = []
+        if manager.visibleKeys.contains(key) {
+            if touchBarEnabledAtLaunch {
+                active.append("Touch Bar")
+            } else if deviceCapabilities.resolveTouchBarMode(selectedTouchBarMode).enabled {
+                inactive.append("Touch Bar（重启后生效）")
+            } else {
+                inactive.append("Touch Bar未启用")
+            }
+        }
+        if manager.menuKeys.contains(key) {
+            active.append(key == TouchBarPluginKey.pomodoro ? "独立菜单栏按钮" : "菜单栏摘要")
+        }
+        if active.isEmpty && inactive.isEmpty { return "未显示" }
+        let effective = active.isEmpty ? "" : "生效：" + active.joined(separator:"、")
+        let unavailable = inactive.isEmpty ? "" : "已选：" + inactive.joined(separator:"、")
+        return [effective,unavailable].filter { !$0.isEmpty }.joined(separator:"；")
     }
     private func name(for key:String) -> String {
         if let metric = MetricID(rawValue:key) { return metric.name }
@@ -325,20 +386,28 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
     @objc private func moveRowUp() { moveSelected(by:-1) }
     @objc private func moveRowDown() { moveSelected(by:1) }
     private func moveSelected(by offset:Int) {
+        guard displayFilter.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
+            message.stringValue = "清除筛选后可调整顺序。"
+            return
+        }
         let from = table.selectedRow, to = from + offset
         guard rows.indices.contains(from), rows.indices.contains(to) else { return }
         rows.swapAt(from,to); table.reloadData(); table.selectRowIndexes(IndexSet(integer:to),byExtendingSelection:false); markDisplayEdited()
     }
     func tableView(_ tableView:NSTableView, pasteboardWriterForRow row:Int) -> NSPasteboardWriting? {
-        guard rows.indices.contains(row) else { return nil }
-        let item = NSPasteboardItem(); item.setString(rows[row],forType:Self.dragType); return item
+        let visibleRows = displayedRows
+        guard displayFilter.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              visibleRows.indices.contains(row) else { return nil }
+        let item = NSPasteboardItem(); item.setString(visibleRows[row],forType:Self.dragType); return item
     }
     func tableView(_ tableView:NSTableView, validateDrop info:NSDraggingInfo, proposedRow row:Int, proposedDropOperation operation:NSTableView.DropOperation) -> NSDragOperation {
-        guard info.draggingSource as? NSTableView === table, info.draggingPasteboard.string(forType:Self.dragType) != nil else { return [] }
+        guard displayFilter.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              info.draggingSource as? NSTableView === table, info.draggingPasteboard.string(forType:Self.dragType) != nil else { return [] }
         table.setDropRow(row,dropOperation:.above); return .move
     }
     func tableView(_ tableView:NSTableView, acceptDrop info:NSDraggingInfo, row:Int, dropOperation:NSTableView.DropOperation) -> Bool {
-        guard let key = info.draggingPasteboard.string(forType:Self.dragType), let from = rows.firstIndex(of:key), row >= 0, row <= rows.count else { return false }
+        guard displayFilter.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              let key = info.draggingPasteboard.string(forType:Self.dragType), let from = rows.firstIndex(of:key), row >= 0, row <= rows.count else { return false }
         rows.remove(at:from); let to = min(rows.count,row > from ? row-1 : row); rows.insert(key,at:to)
         table.reloadData(); table.selectRowIndexes(IndexSet(integer:to),byExtendingSelection:false); markDisplayEdited(); return true
     }
@@ -348,7 +417,11 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
         do {
             guard try manager.configurationData() == expectedConfiguration else { message.stringValue = "配置已更新，请重新打开设置窗口后再修改显示项目。"; return }
             try manager.saveDisplay(order:rows.filter { bar.contains($0) },menuOrder:rows.filter { menuSelection.contains($0) },catalogOrder:rows,cpuTemperatureKey:sensorChoice.selectedItem?.representedObject as? String ?? CoreTemperature.selection)
-            expectedConfiguration = try manager.configurationData(); hasPendingDisplayEdits = false
+            expectedConfiguration = try manager.configurationData()
+            rows = manager.catalogKeys
+            bar = Set(manager.configuration.order)
+            menuSelection = Set(manager.configuration.menuOrder ?? [TouchBarPluginKey.gptUsage,TouchBarPluginKey.todayTokens,TouchBarPluginKey.pomodoro])
+            hasPendingDisplayEdits = false
             didSave(); message.stringValue = "已保存并生效"; table.reloadData()
         } catch { message.stringValue = "保存失败：\(error.localizedDescription)" }
     }
@@ -357,9 +430,9 @@ final class MonitorSettingsWindow: NSWindowController, NSWindowDelegate, NSTabVi
         // Do not reload row/cell views during mouse tracking or editing. Keep checkboxes
         // and the scroll position attached; newly visible cells get current text via viewFor.
         if tabs.selectedTabViewItem?.identifier as? String == "display" {
-            for row in rows.indices {
-                guard let label = table.view(atColumn:3,row:row,makeIfNecessary:false) as? NSTextField else { continue }
-                let text = preview(rows[row]); if label.stringValue != text { label.stringValue = text }
+            for (row,key) in displayedRows.enumerated() {
+                guard let label = table.view(atColumn:table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "preview" }) ?? 4,row:row,makeIfNecessary:false) as? NSTextField else { continue }
+                let text = preview(key); if label.stringValue != text { label.stringValue = text }
             }
         }
         let snapshot = monitor.snapshot
