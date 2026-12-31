@@ -1,0 +1,86 @@
+name: Release GoodBar
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }} release asset
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.ref }}
+
+      - name: Confirm native runner architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: test "$(/usr/bin/uname -m)" = "$EXPECTED_ARCH"
+
+      - name: Build and checksum app
+        run: /bin/zsh build-app.sh --arch "${{ matrix.arch }}" --no-open
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoodBar-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            dist/GoodBar-*.zip
+            dist/GoodBar-*.zip.sha256
+            dist/GoodBar-*-build-manifest.txt
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: macos-15
+    steps:
+      - name: Download architecture assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create combined checksum list
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          checksums=(GoodBar-*.zip.sha256)
+          test "${#checksums[@]}" -eq 2
+          cat "${checksums[@]}" > SHA256SUMS.txt
+
+      - name: Create release with generated notes
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: GoodBar ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            GoodBar release assets are built by CI on native arm64 and x86_64 runners.
+            Each ZIP includes an accompanying `.sha256` file; `SHA256SUMS.txt` lists both assets.
+          files: |
+            dist/GoodBar-*.zip
+            dist/GoodBar-*.zip.sha256
+            dist/GoodBar-*-build-manifest.txt
+            dist/SHA256SUMS.txt

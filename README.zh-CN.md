@@ -23,7 +23,7 @@ GoodBar 是面向 Intel 与 Apple 芯片 Mac 的实验性 macOS 工具。Touch B
 
 ## 安装
 
-1. 从[最新 Release](https://github.com/YiClaw/macos-goodbar/releases/latest) 下载 `GoodBar-<version>-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。
+1. 从[最新 Release](https://github.com/YiClaw/macos-goodbar/releases/latest) 下载 `GoodBar-0.6.5-<arch>.zip`——Apple 芯片选 `arm64`，Intel 选 `x86_64`。Release 资产由 CI 构建；启动前请用随附的 `.sha256` 文件（或 `SHA256SUMS.txt`）校验 ZIP。
 2. 解压后把 `GoodBar.app` 拖入「应用程序」。
 3. 首次启动：安装包为 ad-hoc 签名且未公证，Gatekeeper 可能要求确认——右键点击应用选择**打开**，或用 `xattr -cr /Applications/GoodBar.app` 清除隔离属性。
 4. 细节（含可选风扇辅助服务）见[安装与卸载说明](docs/INSTALLATION.md)。

@@ -23,7 +23,7 @@ GoodBar is an experimental macOS companion for Intel and Apple silicon Macs. Tou
 
 ## Install
 
-1. Download `GoodBar-<version>-<arch>.zip` from the [latest release](https://github.com/YiClaw/macos-goodbar/releases/latest) — `arm64` for Apple silicon, `x86_64` for Intel.
+1. Download `GoodBar-0.6.5-<arch>.zip` from the [latest release](https://github.com/YiClaw/macos-goodbar/releases/latest) — `arm64` for Apple silicon, `x86_64` for Intel. Release assets are built by CI; verify the ZIP with its accompanying `.sha256` file (or `SHA256SUMS.txt`) before opening it.
 2. Unzip and drag `GoodBar.app` into `/Applications`.
 3. First launch: the package is ad-hoc signed and not notarized, so Gatekeeper may ask for confirmation — right-click the app and choose **Open**, or clear the quarantine attribute with `xattr -cr /Applications/GoodBar.app`.
 4. See [installation and removal](docs/INSTALLATION.md) for details, including the optional fan helper.
